@@ -34,7 +34,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* SWEEKS_VERSION = "0.1.0";
+static constexpr const char* SWEEKS_VERSION = "0.1.1";
 static constexpr size_t      CHUNK_SIZE     = 800;   // bytes
 static constexpr size_t      CHUNK_OVERLAP  = 100;   // bytes
 static constexpr size_t      MAX_FILE_READ  = 10 * 1024 * 1024; // 10 MB
@@ -105,16 +105,21 @@ static bool write_private_file(const fs::path& p, const std::string& data) {
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
     ::chmod(p.parent_path().c_str(), 0700);
-    const int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    // Write to a temp file, flush it to disk, then rename over the target.
+    // A crash in the middle leaves the old file intact instead of a half-written one.
+    const fs::path tmp = p.string() + ".tmp";
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return false;
     fchmod(fd, 0600);
     size_t off = 0;
     while (off < data.size()) {
         const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
-        if (n <= 0) { close(fd); return false; }
+        if (n <= 0) { close(fd); ::unlink(tmp.c_str()); return false; }
         off += static_cast<size_t>(n);
     }
+    ::fsync(fd);
     close(fd);
+    if (::rename(tmp.c_str(), p.c_str()) != 0) { ::unlink(tmp.c_str()); return false; }
     return true;
 }
 
@@ -182,6 +187,54 @@ static std::string format_duration(long long s) {
 }
 
 // ============================================================================
+// Text helpers: UTF-8 decoding and Arabic normalization
+// ============================================================================
+
+static std::u32string utf8_decode(const std::string& s) {
+    std::u32string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        char32_t cp = 0xFFFD;
+        size_t len = 1;
+        if (c < 0x80) { cp = c; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1F) << 6) | (s[i+1] & 0x3F); len = 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) { cp = ((c & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F); len = 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) { cp = ((c & 0x07) << 18) | ((s[i+1] & 0x3F) << 12) | ((s[i+2] & 0x3F) << 6) | (s[i+3] & 0x3F); len = 4; }
+        out.push_back(cp);
+        i += len;
+    }
+    return out;
+}
+
+static void utf8_append(std::string& out, char32_t cp) {
+    if (cp < 0x80) out.push_back(static_cast<char>(cp));
+    else if (cp < 0x800) { out.push_back(static_cast<char>(0xC0 | (cp >> 6))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+    else if (cp < 0x10000) { out.push_back(static_cast<char>(0xE0 | (cp >> 12))); out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+    else { out.push_back(static_cast<char>(0xF0 | (cp >> 18))); out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F))); out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+}
+
+// Punctuation and symbols outside ASCII that must split words (Arabic comma,
+// semicolon, question mark, guillemets, general punctuation, CJK punctuation...).
+static bool is_non_ascii_separator(char32_t c) {
+    return (c >= 0x80 && c <= 0xBF && c != 0xAA && c != 0xB5 && c != 0xBA) || c == 0xD7 || c == 0xF7 ||
+           c == 0x060C || c == 0x061B || c == 0x061F || (c >= 0x066A && c <= 0x066D) || c == 0x06D4 ||
+           (c >= 0x2000 && c <= 0x206F) || (c >= 0x3000 && c <= 0x303F) ||
+           c == 0xFEFF || c == 0xFFFD;
+}
+
+// Returns 0 when the character must be dropped, otherwise the normalized char.
+static char32_t normalize_char(char32_t c) {
+    if ((c >= 0x064B && c <= 0x065F) || c == 0x0670 || c == 0x0640) return 0;  // diacritics, tatweel
+    if (c == 0x0623 || c == 0x0625 || c == 0x0622 || c == 0x0671) return 0x0627;  // alef variants -> ا
+    if (c == 0x0629) return 0x0647;                                                // ة -> ه
+    if (c == 0x0649) return 0x064A;                                                // ى -> ي
+    if (c >= 0x0660 && c <= 0x0669) return U'0' + (c - 0x0660);                    // Arabic-Indic digits
+    if (c >= 0x06F0 && c <= 0x06F9) return U'0' + (c - 0x06F0);                    // Persian digits
+    return c;
+}
+
+// ============================================================================
 // BM25 index (chunked)
 // ============================================================================
 
@@ -210,9 +263,11 @@ public:
         auto existing = m_doc_chunks.find(doc_id);
         if (existing != m_doc_chunks.end()) {
             for (size_t idx : existing->second) m_chunks[idx].deleted = true;
+            m_dead += existing->second.size();
             m_doc_chunks.erase(existing);
         }
         m_doc_texts.erase(doc_id);
+        compactIfNeeded();
         if (text.empty()) return;
 
         const auto pieces = chunkText(text, CHUNK_SIZE, CHUNK_OVERLAP);
@@ -239,8 +294,10 @@ public:
         auto it = m_doc_chunks.find(doc_id);
         if (it == m_doc_chunks.end()) return false;
         for (size_t idx : it->second) m_chunks[idx].deleted = true;
+        m_dead += it->second.size();
         m_doc_chunks.erase(it);
         m_doc_texts.erase(doc_id);
+        compactIfNeeded();
         return true;
     }
 
@@ -250,6 +307,7 @@ public:
         m_postings.clear();
         m_doc_chunks.clear();
         m_doc_texts.clear();
+        m_dead = 0;
     }
 
     std::vector<SearchResult> search(const std::string& query, int top_k) const {
@@ -325,35 +383,57 @@ public:
     }
 
 private:
+    // Splits text into lowercase, Arabic-normalized terms. Works on code points,
+    // so Arabic punctuation (، ؛ ؟) separates words instead of sticking to them.
     static std::vector<std::string> tokenize(const std::string& text) {
         std::vector<std::string> tokens;
         std::string cur;
-        for (unsigned char c : text) {
-            const bool is_tok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-                                (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
-            if (is_tok) {
-                if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
-                cur.push_back(static_cast<char>(c));
-            } else if (!cur.empty()) {
-                tokens.push_back(cur);
-                cur.clear();
+        for (char32_t c : utf8_decode(text)) {
+            if (c < 0x80) {
+                const bool is_tok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                                    (c >= 'A' && c <= 'Z') || c == '_';
+                if (is_tok) {
+                    if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
+                    cur.push_back(static_cast<char>(c));
+                } else if (!cur.empty()) { tokens.push_back(cur); cur.clear(); }
+                continue;
             }
+            if (is_non_ascii_separator(c)) {
+                if (!cur.empty()) { tokens.push_back(cur); cur.clear(); }
+                continue;
+            }
+            const char32_t n = normalize_char(c);
+            if (n == 0) continue;  // diacritic or tatweel: dropped, word continues
+            utf8_append(cur, n);
         }
         if (!cur.empty()) tokens.push_back(cur);
         return tokens;
     }
 
+    // True when a chunk may be cut right after byte i (ASCII separator, or the
+    // last byte of an Arabic comma / semicolon / question mark).
+    static bool break_after(const std::string& t, size_t i) {
+        const unsigned char c = static_cast<unsigned char>(t[i]);
+        if (c == ' ' || c == '\n' || c == '\t' || c == '.' || c == ',' || c == ';' ||
+            c == ':' || c == '!' || c == '?') return true;
+        if (i > 0 && static_cast<unsigned char>(t[i - 1]) == 0xD8 &&
+            (c == 0x8C || c == 0x9B || c == 0x9F)) return true;  // ، ؛ ؟
+        return false;
+    }
+
     static std::vector<std::string> chunkText(const std::string& text,
                                               size_t maxLen, size_t overlap) {
         std::vector<std::string> out;
-        size_t n = text.size();
+        const size_t n = text.size();
         if (n == 0) return out;
         size_t start = 0;
         while (start < n) {
             size_t end = std::min(start + maxLen, n);
             if (end < n) {
-                size_t sp = text.find_last_of(" \n\t.,;:!?،؟", end);
-                if (sp != std::string::npos && sp > start + maxLen / 2) end = sp;
+                // Look backwards for a natural break in the second half of the chunk.
+                for (size_t i = end; i > start + maxLen / 2; --i) {
+                    if (break_after(text, i - 1)) { end = i; break; }
+                }
             }
             while (end < n && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) ++end;
             out.push_back(text.substr(start, end - start));
@@ -364,7 +444,25 @@ private:
         return out;
     }
 
+    // Deleted chunks stay in m_chunks / m_postings until enough pile up; then
+    // everything is rebuilt from the live chunks so memory and search time stay flat.
+    void compactIfNeeded() {
+        if (m_dead < 32 || m_dead * 2 < m_chunks.size()) return;
+        std::vector<Chunk> live;
+        live.reserve(m_chunks.size() - m_dead);
+        for (auto& c : m_chunks) if (!c.deleted) live.push_back(std::move(c));
+        m_chunks = std::move(live);
+        m_postings.clear();
+        m_doc_chunks.clear();
+        for (size_t idx = 0; idx < m_chunks.size(); ++idx) {
+            m_doc_chunks[m_chunks[idx].doc_id].push_back(idx);
+            for (const auto& kv : m_chunks[idx].term_freq) m_postings[kv.first].push_back(idx);
+        }
+        m_dead = 0;
+    }
+
     double m_k1, m_b;
+    size_t m_dead = 0;
     mutable std::mutex m_mu;
     std::vector<Chunk> m_chunks;
     std::unordered_map<std::string, std::vector<size_t>> m_postings;
