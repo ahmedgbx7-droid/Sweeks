@@ -41,7 +41,7 @@ custom agents) can talk to it without extra glue.
 | **Stability** | pre-release — public API may change before `1.0` |
 | **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
 | **Platforms** | Linux · macOS · Termux (Android) |
-| **License** | MIT |
+| **License** | GPL-3.0 |
 
 This is the **first tagged release**. Later versions (`0.2.0`, `0.3.0`, …, `1.0`)
 will add capabilities described in the [roadmap](#roadmap), but the core tool
