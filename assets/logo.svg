@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Sweeks logo">
+  <rect width="512" height="512" fill="#12263A"/>
+  <!-- ring -->
+  <circle cx="256" cy="60" r="22" fill="none" stroke="#E9B949" stroke-width="12"/>
+  <rect x="242" y="76" width="28" height="22" rx="4" fill="#E9B949"/>
+  <!-- body + face -->
+  <circle cx="256" cy="262" r="170" fill="#E9B949"/>
+  <circle cx="256" cy="262" r="140" fill="#F7F3E8"/>
+  <!-- ticks -->
+  <path d="M256 134 V160 M256 364 V390 M128 262 H154 M358 262 H384" fill="none" stroke="#12263A" stroke-width="10" stroke-linecap="round"/>
+  <!-- needle -->
+  <path d="M340 178 L271.6 277.6 L240.4 246.4 Z" fill="#D64933"/>
+  <path d="M172 346 L240.4 246.4 L271.6 277.6 Z" fill="#12263A"/>
+  <circle cx="256" cy="262" r="13" fill="#E9B949"/>
+</svg>

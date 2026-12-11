@@ -1,4 +1,6 @@
-# Sweeks
+<p align="center"><img src="assets/logo.svg" alt="Sweeks logo" width="160"></p>
+
+# Sweeks 🧭
 
 **v0.1.0** — Lightweight MCP RAG server written in C++
 
