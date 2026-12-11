@@ -1,0 +1,74 @@
+# Sweeks
+
+**v0.1.0** — Lightweight MCP RAG server written in C++
+
+> One binary. One index file. Zero runtime dependencies.
+
+Sweeks is a single-binary [Model Context Protocol](https://modelcontextprotocol.io)
+server that indexes text documents and exposes them to any LLM client over HTTP.
+Retrieval is powered by a hand-rolled **BM25** engine with UTF-8-aware chunking.
+Everything runs locally, the index persists to disk, and the protocol is plain
+JSON-RPC 2.0 — so any MCP-compatible client (Claude Desktop, Cursor, Cline,
+custom agents) can talk to it without extra glue.
+
+---
+
+## Table of contents
+
+- [Status](#status)
+- [Features](#features)
+- [Architecture](#architecture)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Building](#building)
+- [Usage](#usage)
+- [MCP tools reference](#mcp-tools-reference)
+- [Control panel](#control-panel)
+- [Configuration](#configuration)
+- [Examples](#examples)
+- [File layout](#file-layout)
+- [Security notes](#security-notes)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+---
+
+## Status
+
+| Field | Value |
+|---|---|
+| **Version** | `0.1.0` |
+| **Stability** | pre-release — public API may change before `1.0` |
+| **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
+| **Platforms** | Linux · macOS · Termux (Android) |
+| **License** | MIT |
+
+This is the **first tagged release**. Later versions (`0.2.0`, `0.3.0`, …, `1.0`)
+will add capabilities described in the [roadmap](#roadmap), but the core tool
+surface (`index`, `search`, `delete`, `stats`, `list`, `clear`) is stable and
+will not be removed.
+
+---
+
+## Features
+
+- **BM25 retrieval** — `k1 = 1.5`, `b = 0.75`, standard IDF. No embeddings,
+  no model downloads, no GPU. Works on any text in any language.
+- **UTF-8 aware chunking** — documents are split into ~800-byte chunks with
+  100-byte overlap. Chunk boundaries respect word breaks **and** multi-byte
+  UTF-8 sequences (Arabic, Chinese, emoji, etc.).
+- **Persistent index** — every mutation is written to `~/.sweeks/index.json`.
+  Restart the server and your corpus is still there.
+- **Token auth** — every request must carry a token, either as
+  `Authorization: Bearer <token>` or embedded in the URL: `/mcp/<token>`.
+- **Single binary** — one `sweeks` executable, no runtime, no Python, no Node.
+- **Interactive control panel** — index files, run searches, list documents,
+  view connected AIs — all from the terminal where `sweeks` runs.
+- **RAG-ready output** — `sweeks_search` returns a `context` string
+  pre-formatted for direct injection into an LLM prompt, alongside structured
+  results with per-chunk BM25 scores.
+
+---
+
+## Architecture
+
