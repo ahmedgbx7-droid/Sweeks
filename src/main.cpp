@@ -234,6 +234,90 @@ static char32_t normalize_char(char32_t c) {
     return c;
 }
 
+// ----------------------------------------------------------------------------
+// Arabic stopwords and light stemming
+// ----------------------------------------------------------------------------
+
+// Flip either switch to false to index and search plain normalized words.
+static constexpr bool ARABIC_STEMMING  = true;
+static constexpr bool ARABIC_STOPWORDS = true;
+
+static bool is_arabic_cp(char32_t c) { return c >= 0x0600 && c <= 0x06FF; }
+
+// Applies the same normalization as the tokenizer, so the stopword list below
+// can be written in natural spelling (أ, إ, ة, ى ...).
+static std::string normalize_word(const std::string& w) {
+    std::string out;
+    for (char32_t c : utf8_decode(w)) {
+        const char32_t n = normalize_char(c);
+        if (n != 0) utf8_append(out, n);
+    }
+    return out;
+}
+
+// Very common function words. "على" is left out on purpose: once ى becomes ي
+// it is spelled exactly like the name "علي".
+static const std::set<std::string>& arabic_stopwords() {
+    static const std::set<std::string> words = [] {
+        static const char* const raw[] = {
+            "في", "من", "إلى", "عن", "مع", "بين", "عند", "عندما", "منذ", "خلال", "حتى",
+            "بعد", "قبل", "حيث", "هنا", "هناك",
+            "هذا", "هذه", "ذلك", "تلك", "هؤلاء", "أولئك", "الذي", "التي", "الذين",
+            "هو", "هي", "هم", "هما", "نحن", "أنا", "أنت", "أنتم",
+            "كان", "كانت", "كانوا", "يكون", "تكون", "ليس", "ليست",
+            "لا", "لم", "لن", "ما", "ماذا", "لماذا", "كيف", "متى", "أين", "هل", "أي",
+            "أن", "إن", "أو", "ثم", "لكن", "قد", "كل", "كما", "إذا", "إذ", "إلا",
+            "أيضا", "فقط", "كذلك", "لذلك", "هكذا", "سوف",
+            "له", "لها", "لهم", "به", "بها", "بهم", "منه", "منها", "فيه", "فيها",
+            "عنه", "عنها", "عليه", "عليها",
+        };
+        std::set<std::string> s;
+        for (const char* w : raw) s.insert(normalize_word(w));
+        return s;
+    }();
+    return words;
+}
+
+static bool u32_has_prefix(const std::u32string& w, const std::u32string& p) {
+    return w.size() >= p.size() && w.compare(0, p.size(), p) == 0;
+}
+static bool u32_has_suffix(const std::u32string& w, const std::u32string& s) {
+    return w.size() >= s.size() && w.compare(w.size() - s.size(), s.size(), s) == 0;
+}
+
+// Light stemmer for words that are already normalized (ا for every alef,
+// ه for ة, ي for ى). It removes at most one prefix and one suffix and never
+// leaves fewer than 3 letters, so الكتاب / والكتاب / كتابها / الكتب all meet
+// their root form. Index and query go through the same function, so a rare
+// over-merge costs a little precision but never hides a match.
+static std::string stem_arabic(std::u32string w) {
+    static const std::u32string prefixes[] = { U"وال", U"بال", U"كال", U"فال", U"لل", U"ال" };
+    bool stripped = false;
+    for (const auto& p : prefixes) {
+        if (u32_has_prefix(w, p) && w.size() >= p.size() + 3) {
+            w.erase(0, p.size());
+            stripped = true;
+            break;
+        }
+    }
+    // A lone leading و (and) is only removed when 4+ letters remain: وزن / وقت stay intact.
+    if (!stripped && w.size() >= 5 && w[0] == U'و') w.erase(0, 1);
+
+    // A word that still starts with ال (too short to strip it, like الله) is left alone.
+    const bool short_with_article = !stripped && u32_has_prefix(w, U"ال");
+    static const std::u32string suffixes[] = { U"ها", U"ان", U"ات", U"ون", U"ين", U"يه", U"ه", U"ي" };
+    for (const auto& s : suffixes) {
+        if (short_with_article) break;
+        if (u32_has_suffix(w, s) && w.size() >= s.size() + 3) {
+            w.erase(w.size() - s.size());
+            break;
+        }
+    }
+    std::string out;
+    for (char32_t c : w) utf8_append(out, c);
+    return out;
+}
+
 // ============================================================================
 // BM25 index (chunked)
 // ============================================================================
@@ -314,6 +398,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mu);
         std::vector<SearchResult> results;
         auto q_tokens = tokenize(query);
+        if (q_tokens.empty()) q_tokens = tokenize(query, false);  // query was only stopwords
         if (q_tokens.empty()) return results;
 
         std::unordered_map<std::string, int> q_tf;
@@ -383,9 +468,10 @@ public:
     }
 
 private:
-    // Splits text into lowercase, Arabic-normalized terms. Works on code points,
-    // so Arabic punctuation (، ؛ ؟) separates words instead of sticking to them.
-    static std::vector<std::string> tokenize(const std::string& text) {
+    // Splits text into lowercase, Arabic-normalized, lightly stemmed terms.
+    // Works on code points, so Arabic punctuation (، ؛ ؟) separates words instead
+    // of sticking to them. Arabic stopwords are dropped unless drop_stopwords is false.
+    static std::vector<std::string> tokenize(const std::string& text, bool drop_stopwords = true) {
         std::vector<std::string> tokens;
         std::string cur;
         for (char32_t c : utf8_decode(text)) {
@@ -395,19 +481,33 @@ private:
                 if (is_tok) {
                     if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
                     cur.push_back(static_cast<char>(c));
-                } else if (!cur.empty()) { tokens.push_back(cur); cur.clear(); }
+                } else flushToken(tokens, cur, drop_stopwords);
                 continue;
             }
-            if (is_non_ascii_separator(c)) {
-                if (!cur.empty()) { tokens.push_back(cur); cur.clear(); }
-                continue;
-            }
+            if (is_non_ascii_separator(c)) { flushToken(tokens, cur, drop_stopwords); continue; }
             const char32_t n = normalize_char(c);
             if (n == 0) continue;  // diacritic or tatweel: dropped, word continues
             utf8_append(cur, n);
         }
-        if (!cur.empty()) tokens.push_back(cur);
+        flushToken(tokens, cur, drop_stopwords);
         return tokens;
+    }
+
+    // Finishes one word: Arabic-only words are checked against the stopword list
+    // and stemmed; everything else (Latin, digits, mixed) is kept as is.
+    static void flushToken(std::vector<std::string>& tokens, std::string& cur, bool drop_stopwords) {
+        if (cur.empty()) return;
+        const std::u32string cps = utf8_decode(cur);
+        const bool arabic = std::all_of(cps.begin(), cps.end(), is_arabic_cp);
+        if (arabic) {
+            if (drop_stopwords && ARABIC_STOPWORDS && arabic_stopwords().count(cur)) {
+                cur.clear();
+                return;
+            }
+            if (ARABIC_STEMMING) { tokens.push_back(stem_arabic(cps)); cur.clear(); return; }
+        }
+        tokens.push_back(std::move(cur));
+        cur.clear();
     }
 
     // True when a chunk may be cut right after byte i (ASCII separator, or the
