@@ -19,6 +19,7 @@ custom agents) can talk to it without extra glue.
 
 - [Status](#status)
 - [Features](#features)
+- [Quick start](#quick-start)
 - [Architecture](#architecture)
 - [Requirements](#requirements)
 - [Installation](#installation)
@@ -69,6 +70,28 @@ will not be removed.
 - **RAG-ready output** — `sweeks_search` returns a `context` string
   pre-formatted for direct injection into an LLM prompt, alongside structured
   results with per-chunk BM25 scores.
+
+---
+
+## Quick start
+
+```sh
+git clone https://github.com/ahmedgbx7-droid/Sweeks.git
+cd Sweeks
+./run.sh
+```
+
+`run.sh` takes care of everything: it installs what is missing (cmake, git and
+a C++17 compiler), downloads nlohmann/json and cpp-httplib on the first build,
+builds Sweeks and starts it. Later runs only rebuild when the source changed.
+Any option is passed straight to Sweeks:
+
+```sh
+./run.sh --port 9000
+./run.sh --rebuild     # force a rebuild first
+```
+
+The first build needs internet and takes a few minutes on a phone.
 
 ---
 
