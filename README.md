@@ -34,6 +34,7 @@ custom agents) can talk to it without extra glue.
 - [Security notes](#security-notes)
 - [Tests](#tests)
 - [Roadmap](#roadmap)
+- [Project](#project)
 - [License](#license)
 
 ---
@@ -376,6 +377,13 @@ Ideas, not promises:
 - Tokens limited to one collection.
 - Smaller incremental builds (the code is one translation unit today).
 - Benchmarks and limits for very large corpora.
+
+## Project
+
+- [CHANGELOG](CHANGELOG.md): what changed in each version
+- [CONTRIBUTING](CONTRIBUTING.md): how to build, test and send a change
+- [SECURITY](SECURITY.md): how to report a vulnerability
+- [CODE_OF_CONDUCT](CODE_OF_CONDUCT.md): how we treat each other
 
 ## License
 
