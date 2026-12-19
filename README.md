@@ -2,7 +2,7 @@
 
 # Sweeks 🧭
 
-**v0.5.0** — Lightweight MCP RAG server written in C++
+**v0.6.0** — Lightweight MCP RAG server written in C++
 
 > One binary. One index file. Zero runtime dependencies.
 
@@ -26,11 +26,13 @@ custom agents) can talk to it without extra glue.
 - [Building](#building)
 - [Usage](#usage)
 - [MCP tools reference](#mcp-tools-reference)
+- [Integrations](#integrations)
 - [Control panel](#control-panel)
 - [Configuration](#configuration)
 - [Examples](#examples)
 - [File layout](#file-layout)
 - [Security notes](#security-notes)
+- [Tests](#tests)
 - [Roadmap](#roadmap)
 - [License](#license)
 
@@ -40,7 +42,7 @@ custom agents) can talk to it without extra glue.
 
 | Field | Value |
 |---|---|
-| **Version** | `0.5.0` |
+| **Version** | `0.6.0` |
 | **Stability** | pre-release — public API may change before `1.0` |
 | **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
 | **Platforms** | Linux · macOS · Termux (Android) |
@@ -121,6 +123,84 @@ see `./run.sh --help`.
 
 ## Architecture
 
+```
+ AI client ──HTTP JSON-RPC──▶  cpp-httplib server  ──▶  request handler (tools, resources, prompts)
+ (token in URL/header)          auth · roles · login limit        │
+                                                                  ▼
+ watched folders ──▶ sync / extract ──▶  BM25 index (in memory) ◀──▶ document log (docs.jsonl)
+ (pdf docx html …)   (.sweeksignore)     chunks · postings           append-only, text on disk
+```
+
+- **Index.** Each document is cut into ~800-byte chunks (100-byte overlap, UTF-8
+  safe; markdown at headings, source code at top-level definitions). Chunks are
+  tokenized (lower-cased, Arabic normalized and lightly stemmed, Arabic stopwords
+  dropped) and kept in an in-memory inverted index scored with BM25
+  (`k1 = 1.5`, `b = 0.75`).
+- **Storage.** The original text lives only on disk, in `~/.sweeks/docs.jsonl`,
+  one line per change. On start the log is replayed to rebuild the index; a torn
+  last line from a crash is dropped. The log is compacted when most of it is dead.
+- **Folders.** `sources.json` remembers each file's size and modification time and
+  which folders are watched, so a restart (or a watch pass) only reads files that
+  changed.
+- **One translation unit.** `src/main.cpp` includes the headers in dependency
+  order; see [File layout](#file-layout).
+
+## Requirements
+
+- A C++17 compiler (g++ or clang++), CMake 3.16+ and git.
+- Internet on the first build: CMake downloads nlohmann/json and cpp-httplib.
+- Linux, macOS or Termux on Android. No other runtime library is needed.
+- Optional: `cloudflared` for a public HTTPS link (Sweeks offers to install it on
+  Termux), `curl` and `python3` to run the tests.
+
+## Installation
+
+```sh
+git clone https://github.com/ahmedgbx7-droid/Sweeks.git
+cd Sweeks
+./run.sh
+```
+
+`run.sh` installs what is missing (cmake, git and a C++17 compiler), builds when
+the source changed and starts Sweeks. See [Quick start](#quick-start).
+
+## Building
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j2
+./build/sweeks --help
+```
+
+A first build on a phone takes a few minutes. Run the checks with
+`bash tests/smoke.sh`.
+
+## Usage
+
+```sh
+./run.sh --local --port 8090                       # this device only
+./run.sh --remote                                  # also your Wi-Fi
+./run.sh --tunnel                                  # also a public HTTPS link
+./run.sh --watch ~/notes --watch "~/docs=work"     # keep folders indexed
+```
+
+Options (`sweeks --help` lists them all):
+
+| Option | Meaning |
+|---|---|
+| `--local` / `--remote` / `--tunnel` / `--no-tunnel` | Where Sweeks can be reached. Without them it asks. |
+| `--host <addr>`, `--port <n>` | Bind address (default `127.0.0.1`) and port (default `8080`). |
+| `--token <secret>`, `--reset-token` | Use your own token (16+ chars) or make a new saved one. |
+| `--read-token <secret\|auto>` | A second token that can only search and read. |
+| `--allow-path <folder>` | Only let AI clients index files inside these folders (repeatable). |
+| `--watch <folder>[=name]` | Keep a folder synced, filed under a collection (repeatable). |
+| `--watch-interval <s>` | Seconds between checks of watched folders (default 5). |
+| `--tunnel-token`, `--public-host`, `--ngrok-domain` | A fixed public link (Cloudflare named tunnel or ngrok). |
+
+The MCP endpoint is `http://<host>:<port>/mcp/<token>`; `Authorization: Bearer
+<token>` works too. Add it to an MCP client as a streamable-HTTP server, for
+example `claude mcp add --transport http sweeks http://127.0.0.1:8080/mcp/<token>`.
+
 ## MCP tools reference
 
 | Tool | What it does |
@@ -180,6 +260,75 @@ with `SWEEKS_PORT`, and `SWEEKS_HOST` if Sweeks runs elsewhere). The token is re
 from `~/.sweeks/token` (or `SWEEKS_TOKEN`) and handed to `curl` on stdin, so it
 never appears in the process list.
 
+## Control panel
+
+When Sweeks runs in a terminal it shows a prompt:
+
+| Command | Effect |
+|---|---|
+| `status`, `stats` | Version, uptime, address, AIs seen, documents, chunks. |
+| `list` | Indexed document ids. |
+| `search <query>` | BM25 search (quotes make a phrase). |
+| `index <path> [--full]` | Index a file, or sync a folder (`--full` rereads everything). |
+| `watch <folder> [collection]`, `unwatch <folder>`, `watching` | Keep folders in sync. |
+| `delete <id>`, `clear` | Remove a document / everything. |
+| `save` | Compact the log (changes are already saved). |
+| `ai` | AIs that talked to Sweeks recently. |
+| `link`, `token` | The MCP URL, the tokens. Never paste these anywhere. |
+| `quit` | Stop Sweeks. |
+
+## Configuration
+
+Environment variables: `SWEEKS_HOST`, `SWEEKS_PORT`, `SWEEKS_TOKEN`,
+`SWEEKS_READ_TOKEN`, `SWEEKS_ALLOW_PATHS` (`a:b:c`), `SWEEKS_HOME` (default
+`~/.sweeks`), `SWEEKS_TUNNEL_TOKEN`, `SWEEKS_PUBLIC_HOST`, `SWEEKS_NGROK_DOMAIN`.
+
+Ignore rules (`.sweeksignore`, or `~/.sweeks/ignore` for every folder) are
+gitignore-style: `secret/`, `*.log`, `/build`, `!keep.log`, `# comment`. Defaults
+skip `.git`, `node_modules`, `build`, `.obsidian`, `.trash`, images, archives and
+binaries.
+
+Fixed numbers: chunks of ~800 bytes with 100 bytes overlap, files up to 10 MB
+(50 MB for pdf/docx/html), at most 500 documents per batch call.
+
+## Examples
+
+```sh
+URL=http://127.0.0.1:8080/mcp/$(cat ~/.sweeks/token)
+
+# index a note, then search it (quotes = exact phrase)
+curl -s $URL -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,
+  "method":"tools/call","params":{"name":"sweeks_index",
+  "arguments":{"id":"notes/ideas.md","text":"A compass needs a steady hand"}}}'
+
+curl -s $URL -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":2,
+  "method":"tools/call","params":{"name":"sweeks_search",
+  "arguments":{"query":"\"steady hand\"","top_k":3}}}'
+```
+
+Do not paste a URL that contains your token into chats, issues or logs.
+
+## File layout
+
+```
+src/main.cpp       entry point: command line, routes, panel loop
+src/common.hpp     includes, version, constants
+src/util.hpp       string/file/token/time helpers
+src/text.hpp       UTF-8 and Arabic normalization/stemming
+src/bm25.hpp       the BM25 index (chunking, search, fuzzy, phrases)
+src/store.hpp      document log, file bookkeeping, what Sweeks may read
+src/mcp.hpp        MCP requests: tools, resources, prompts
+src/auth.hpp       settings, tokens and roles, login limit
+src/terminal.hpp   control panel and terminal helpers
+src/sync.hpp       file reading, folder sync and watching
+src/config.hpp     environment and saved settings
+src/tunnel.hpp     Cloudflare / ngrok public links
+src/extract.hpp    pdf, docx, html, .sweeksignore, structure-aware blocks
+integrations/dibs/ Dibs extension
+tests/smoke.sh     end-to-end checks
+~/.sweeks/         token, read_token, docs.jsonl, sources.json, config.json, ignore
+```
+
 ## Security notes
 
 Sweeks gives whoever holds the token read access to everything you index, so
@@ -215,3 +364,19 @@ indexing, persistence and crash recovery, folder sync, authentication,
 read-only tokens, protected paths and the login limit. It needs a built
 `build/sweeks`, `curl` and `python3`. The same script runs in GitHub Actions on
 every push (`.github/workflows/ci.yml`).
+
+## Roadmap
+
+Ideas, not promises:
+
+- Optional semantic (embedding) search next to BM25. It needs a model or an
+  external API, so it would stay opt-in to keep the zero-dependency default.
+- OCR for scanned PDFs and support for PDF fonts with custom encodings (common in
+  Arabic PDFs); today those files are skipped with a message.
+- Tokens limited to one collection.
+- Smaller incremental builds (the code is one translation unit today).
+- Benchmarks and limits for very large corpora.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
