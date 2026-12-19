@@ -2,7 +2,7 @@
 
 # Sweeks 🧭
 
-**v0.2.0** — Lightweight MCP RAG server written in C++
+**v0.3.0** — Lightweight MCP RAG server written in C++
 
 > One binary. One index file. Zero runtime dependencies.
 
@@ -40,16 +40,15 @@ custom agents) can talk to it without extra glue.
 
 | Field | Value |
 |---|---|
-| **Version** | `0.2.0` |
+| **Version** | `0.3.0` |
 | **Stability** | pre-release — public API may change before `1.0` |
 | **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
 | **Platforms** | Linux · macOS · Termux (Android) |
 | **License** | GPL-3.0 |
 
-This is the **first tagged release**. Later versions (`0.2.0`, `0.3.0`, …, `1.0`)
-will add capabilities described in the [roadmap](#roadmap), but the core tool
-surface (`index`, `search`, `delete`, `stats`, `list`, `clear`) is stable and
-will not be removed.
+Later versions will add capabilities described in the [roadmap](#roadmap), but
+the core tool surface (`index`, `search`, `delete`, `stats`, `list`, `clear`) is
+stable and will not be removed. New tool arguments are always optional.
 
 ---
 
@@ -120,3 +119,27 @@ see `./run.sh --help`.
 
 ## Architecture
 
+## MCP tools reference
+
+| Tool | What it does |
+|---|---|
+| `sweeks_index` | Index one document: `path` (server-side file; `.pdf`, `.docx`, `.html` are converted) or `id` + `text`. Optional `collection`. Re-indexing an id replaces it. |
+| `sweeks_index_batch` | Index up to 500 documents in one call: `documents: [{id, text}` or `{path}, collection?]`, plus an optional default `collection`. Returns counts and per-entry errors. |
+| `sweeks_search` | BM25 search. `query` (use `"double quotes"` for an exact phrase), `top_k`, `collection`, `path_contains`, `ext`, `fuzzy` (default true). Returns scored chunks and a `context` string ready for a prompt. |
+| `sweeks_get` | Read back what was indexed. With `chunk_id` (from a search result) it returns that chunk plus `before`/`after` neighbours (default 1 each). With `id` it returns the whole document, paged by `offset`/`limit` bytes. |
+| `sweeks_list` | Document ids, optionally only one `collection`. |
+| `sweeks_stats` | Documents, chunks, vocabulary, index file size and documents per collection. |
+| `sweeks_delete` | Delete a document by id. |
+| `sweeks_clear` | Remove everything, or only one `collection`. |
+
+**Collections** are optional namespaces (a project, a vault). A document belongs
+to at most one; documents without one are in the default collection. Searches
+without `collection` look in all of them.
+
+**Resources.** Every indexed document is also an MCP resource at
+`sweeks://doc/<id>` (`resources/list`, `resources/templates/list`,
+`resources/read`), so clients that attach resources can pick documents directly.
+
+**Prompts.** `answer_from_index` (arguments `question`, optional `collection`)
+is a ready-made prompt that tells the model to search, read the surrounding
+chunks with `sweeks_get`, and answer with citations.

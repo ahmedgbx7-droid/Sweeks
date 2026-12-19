@@ -38,7 +38,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* SWEEKS_VERSION = "0.2.0";
+static constexpr const char* SWEEKS_VERSION = "0.3.0";
 static constexpr size_t      CHUNK_SIZE     = 800;   // bytes
 static constexpr size_t      CHUNK_OVERLAP  = 100;   // bytes
 static constexpr size_t      MAX_FILE_READ  = 10 * 1024 * 1024; // 10 MB
@@ -341,6 +341,7 @@ struct Chunk {
     std::unordered_map<std::string, int> term_freq;
     int length = 0;
     bool deleted = false;
+    std::string collection;  // "" = default collection
 };
 
 struct SearchResult {
@@ -353,6 +354,7 @@ struct SearchResult {
 struct SearchOptions {
     std::string id_contains;  // keep only documents whose id contains this text (case-insensitive)
     std::string ext;          // keep only documents whose id ends with this extension
+    std::string collection;   // keep only documents of this collection ("" = all)
     bool fuzzy = true;        // match close spellings of words not in the index
 };
 
@@ -364,6 +366,7 @@ public:
     // so several threads can prepare documents while one at a time commits them.
     struct PreparedDoc {
         std::string id;
+        std::string collection;
         std::vector<Chunk> chunks;
     };
 
@@ -392,9 +395,11 @@ public:
         return out;
     }
 
-    static PreparedDoc prepare(const std::string& doc_id, const std::string& text) {
+    static PreparedDoc prepare(const std::string& doc_id, const std::string& text,
+                               const std::string& collection = std::string()) {
         PreparedDoc d;
         d.id = doc_id;
+        d.collection = collection;
         if (text.empty()) return d;
         const auto pieces = chunkDocument(doc_id, text);
         d.chunks.reserve(pieces.size());
@@ -402,6 +407,7 @@ public:
             Chunk c;
             c.doc_id   = doc_id;
             c.chunk_id = doc_id + "#" + std::to_string(i);
+            c.collection = collection;
             c.text     = pieces[i];
             const auto tokens = tokenize(pieces[i]);
             c.length = static_cast<int>(tokens.size());
@@ -433,8 +439,9 @@ public:
         }
     }
 
-    void addDocument(const std::string& doc_id, const std::string& text) {
-        commit(prepare(doc_id, text));
+    void addDocument(const std::string& doc_id, const std::string& text,
+                     const std::string& collection = std::string()) {
+        commit(prepare(doc_id, text, collection));
     }
 
     bool removeDocument(const std::string& doc_id) {
@@ -553,12 +560,37 @@ public:
         std::lock_guard<std::mutex> lock(m_mu);
         return m_postings.size();
     }
-    std::vector<std::string> listDocs() const {
+    // Document ids, optionally only those of one collection.
+    std::vector<std::string> listDocs(const std::string& collection = std::string()) const {
         std::lock_guard<std::mutex> lock(m_mu);
         std::vector<std::string> out;
         out.reserve(m_doc_chunks.size());
-        for (const auto& kv : m_doc_chunks) out.push_back(kv.first);
+        for (const auto& kv : m_doc_chunks) {
+            if (!collection.empty() && m_chunks[kv.second.front()].collection != collection) continue;
+            out.push_back(kv.first);
+        }
         std::sort(out.begin(), out.end());
+        return out;
+    }
+    // Number of documents per collection ("" is the default collection).
+    std::map<std::string, size_t> collectionCounts() const {
+        std::lock_guard<std::mutex> lock(m_mu);
+        std::map<std::string, size_t> out;
+        for (const auto& kv : m_doc_chunks) out[m_chunks[kv.second.front()].collection]++;
+        return out;
+    }
+    // The chunk n of a document plus `before` chunks ahead of it and `after` behind it.
+    std::vector<SearchResult> chunkWindow(const std::string& doc_id, size_t n, size_t before, size_t after) const {
+        std::lock_guard<std::mutex> lock(m_mu);
+        std::vector<SearchResult> out;
+        auto it = m_doc_chunks.find(doc_id);
+        if (it == m_doc_chunks.end() || n >= it->second.size()) return out;
+        const size_t lo = n > before ? n - before : 0;
+        const size_t hi = std::min(it->second.size() - 1, n + after);
+        for (size_t i = lo; i <= hi; ++i) {
+            const Chunk& c = m_chunks[it->second[i]];
+            out.push_back({c.doc_id, c.chunk_id, c.text, 0.0});
+        }
         return out;
     }
 
@@ -596,6 +628,7 @@ private:
     }
 
     static bool matchesFilter(const Chunk& c, const SearchOptions& o) {
+        if (!o.collection.empty() && c.collection != o.collection) return false;
         if (!o.id_contains.empty() &&
             to_lower(c.doc_id).find(to_lower(o.id_contains)) == std::string::npos) return false;
         if (!o.ext.empty()) {
@@ -773,6 +806,7 @@ private:
 //
 // Line format:   <op> TAB <id as JSON string> [TAB <text as JSON string>] LF
 //   op = A (add / replace), D (delete), C (clear everything)
+//   An A line may carry a 4th field: the collection name as a JSON string.
 //
 // A line cut short by a crash is dropped (and truncated) on the next start.
 
@@ -783,7 +817,7 @@ class DocStore {
 public:
     ~DocStore() { if (m_fd >= 0) ::close(m_fd); }
 
-    // Replays the log and calls add(id, text) once for every live document.
+    // Replays the log and calls add(id, text, collection) once for every live document.
     template <class F>
     size_t load(F add) {
         std::lock_guard<std::mutex> lock(m_mu);
@@ -794,17 +828,20 @@ public:
             std::sort(live.begin(), live.end(),
                       [](const auto& a, const auto& b) { return a.second.off < b.second.off; });
             for (const auto& kv : live) {
-                std::string text;
-                if (readTextLocked(kv.second, text)) { add(kv.first, std::move(text)); ++n; }
+                std::string text, coll;
+                if (readEntryLocked(kv.second, text, &coll)) { add(kv.first, std::move(text), std::move(coll)); ++n; }
             }
         }
         return n;
     }
 
     // Appends an add/replace record. With sync=false the caller must call sync() later.
-    bool put(const std::string& id, const std::string& text, bool sync = true) {
+    bool put(const std::string& id, const std::string& text,
+             const std::string& collection = std::string(), bool sync = true) {
         std::lock_guard<std::mutex> lock(m_mu);
-        std::string line = "A\t" + dumpStr(id) + "\t" + dumpStr(text) + "\n";
+        std::string line = "A\t" + dumpStr(id) + "\t" + dumpStr(text);
+        if (!collection.empty()) line += "\t" + dumpStr(collection);
+        line += "\n";
         uint64_t off = 0;
         if (!appendLocked(line, off, sync)) return false;
         auto old = m_loc.find(id);
@@ -843,10 +880,10 @@ public:
     }
 
     // Original text of a live document, read back from the log.
-    bool get(const std::string& id, std::string& text) const {
+    bool get(const std::string& id, std::string& text, std::string* collection = nullptr) const {
         std::lock_guard<std::mutex> lock(m_mu);
         auto it = m_loc.find(id);
-        return it != m_loc.end() && readTextLocked(it->second, text);
+        return it != m_loc.end() && readEntryLocked(it->second, text, collection);
     }
 
     // Forces a rewrite of the log with only the live documents.
@@ -957,15 +994,22 @@ private:
         return true;
     }
 
-    bool readTextLocked(const Loc& loc, std::string& text) const {
+    // Fields are separated by raw tabs; JSON strings never contain a raw tab.
+    bool readEntryLocked(const Loc& loc, std::string& text, std::string* collection) const {
         std::string line;
         if (!readLineLocked(loc, line)) return false;
         const size_t t1 = line.find('\t');
         if (t1 == std::string::npos) return false;
         const size_t t2 = line.find('\t', t1 + 1);
         if (t2 == std::string::npos) return false;
-        try { text = json::parse(line.substr(t2 + 1)).get<std::string>(); }
-        catch (...) { return false; }
+        const size_t t3 = line.find('\t', t2 + 1);
+        try {
+            text = json::parse(line.substr(t2 + 1, t3 == std::string::npos ? std::string::npos : t3 - t2 - 1)).get<std::string>();
+            if (collection) {
+                collection->clear();
+                if (t3 != std::string::npos) *collection = json::parse(line.substr(t3 + 1)).get<std::string>();
+            }
+        } catch (...) { return false; }
         return true;
     }
 
@@ -1032,11 +1076,13 @@ static std::map<std::string, FileState> g_files;
 static std::set<std::string> g_watch_roots;
 
 static bool commit_doc(Bm25Index& index, const std::string& id, const std::string& text,
-                       Bm25Index::PreparedDoc* prepared = nullptr, bool sync = true) {
+                       Bm25Index::PreparedDoc* prepared = nullptr, bool sync = true,
+                       const std::string& collection = std::string()) {
     std::lock_guard<std::mutex> lock(g_write_mu);
+    const std::string coll = prepared ? prepared->collection : collection;
     if (prepared) index.commit(std::move(*prepared));
-    else index.addDocument(id, text);
-    return g_store.put(id, text, sync);
+    else index.addDocument(id, text, coll);
+    return g_store.put(id, text, coll, sync);
 }
 
 static bool read_indexable(const fs::path& p, std::string& text, std::string& why);  // defined below
@@ -1071,7 +1117,7 @@ static void load_index(Bm25Index& index) {
                 for (const auto& d : j["documents"]) {
                     if (!d.contains("id") || !d["id"].is_string()) continue;
                     if (!d.contains("text") || !d["text"].is_string()) continue;
-                    g_store.put(d["id"].get<std::string>(), d["text"].get<std::string>(), false);
+                    g_store.put(d["id"].get<std::string>(), d["text"].get<std::string>(), std::string(), false);
                     ++n;
                 }
             }
@@ -1083,8 +1129,8 @@ static void load_index(Bm25Index& index) {
             std::cerr << "[Sweeks] Could not import old index.json: " << e.what() << "\n";
         }
     }
-    const size_t n = g_store.load([&index](const std::string& id, std::string text) {
-        index.addDocument(id, text);
+    const size_t n = g_store.load([&index](const std::string& id, std::string text, std::string coll) {
+        index.addDocument(id, text, coll);
     });
     if (n) std::cerr << "[Sweeks] Loaded " << n << " document(s) from " << index_path().string() << "\n";
 }
@@ -1107,8 +1153,21 @@ static json tools_list() {
         {{"type","object"},{"properties", {
             {"id",   {{"type","string"},{"description","Unique document id (required unless 'path' is given)"}}},
             {"text", {{"type","string"},{"description","Document text (required unless 'path' is given)"}}},
-            {"path", {{"type","string"},{"description","Server-side file path to read (overrides text)"}}}
+            {"path", {{"type","string"},{"description","Server-side file path to read (overrides text). .pdf, .docx and .html are converted to text."}}},
+            {"collection", {{"type","string"},{"description","Optional collection (namespace) to file the document under, e.g. a project name"}}}
         }}}));
+
+    tools.push_back(tool_definition("sweeks_index_batch",
+        "Index many documents in one call (max 500). Each entry needs 'path', or 'id' + 'text'; an entry can set its own 'collection'.",
+        {{"type","object"},{"properties", {
+            {"documents", {{"type","array"},{"items", {{"type","object"},{"properties", {
+                {"id",         {{"type","string"}}},
+                {"text",       {{"type","string"}}},
+                {"path",       {{"type","string"}}},
+                {"collection", {{"type","string"}}}
+            }}}}}},
+            {"collection", {{"type","string"},{"description","Default collection for entries that do not set one"}}}
+        }},{"required", json::array({"documents"})}}));
 
     tools.push_back(tool_definition("sweeks_search",
         "Search indexed chunks with BM25 (Arabic-aware, typo-tolerant, supports \"exact phrases\" and filters). Returns top-K chunks with scores and a 'context' string ready for RAG.",
@@ -1117,8 +1176,22 @@ static json tools_list() {
             {"top_k",   {{"type","integer"},{"default",5}}},
             {"path_contains", {{"type","string"},{"description","Only search documents whose id/path contains this text"}}},
             {"ext",     {{"type","string"},{"description","Only search documents with this extension, e.g. md or .cpp"}}},
-            {"fuzzy",   {{"type","boolean"},{"default",true},{"description","Match close spellings of words that are not in the index"}}}
+            {"fuzzy",   {{"type","boolean"},{"default",true},{"description","Match close spellings of words that are not in the index"}}},
+            {"collection", {{"type","string"},{"description","Only search this collection"}}}
         }},{"required", json::array({"query"})}}));
+
+    tools.push_back(tool_definition("sweeks_get",
+        "Read an indexed document, or one chunk with its neighbours. "
+        "Give 'id' for a whole document (paged with offset/limit, in bytes), or 'chunk_id' (as returned by "
+        "sweeks_search, like 'notes.md#3') to get that chunk plus 'before'/'after' surrounding chunks (default 1 each).",
+        {{"type","object"},{"properties", {
+            {"id",       {{"type","string"}}},
+            {"chunk_id", {{"type","string"}}},
+            {"before",   {{"type","integer"},{"default",1},{"description","Chunks before chunk_id (0-10)"}}},
+            {"after",    {{"type","integer"},{"default",1},{"description","Chunks after chunk_id (0-10)"}}},
+            {"offset",   {{"type","integer"},{"default",0},{"description","Byte offset into the document"}}},
+            {"limit",    {{"type","integer"},{"default",20000},{"description","Max bytes to return (1-200000)"}}}
+        }}}));
 
     tools.push_back(tool_definition("sweeks_delete",
         "Delete a document (all its chunks).",
@@ -1126,19 +1199,51 @@ static json tools_list() {
          {"required", json::array({"id"})}}));
 
     tools.push_back(tool_definition("sweeks_stats",
-        "Index statistics: documents, chunks, vocabulary size.",
+        "Index statistics: documents, chunks, vocabulary size, and documents per collection.",
         {{"type","object"},{"properties", json::object()}}));
 
     tools.push_back(tool_definition("sweeks_list",
-        "List indexed document ids.",
-        {{"type","object"},{"properties", json::object()}}));
+        "List indexed document ids, optionally only one collection.",
+        {{"type","object"},{"properties", {
+            {"collection", {{"type","string"}}}
+        }}}));
 
     tools.push_back(tool_definition("sweeks_clear",
-        "Remove all documents from the index (persisted).",
-        {{"type","object"},{"properties", json::object()}}));
+        "Remove all documents from the index (persisted), or only one collection when 'collection' is given.",
+        {{"type","object"},{"properties", {
+            {"collection", {{"type","string"},{"description","Only remove this collection"}}}
+        }}}));
 
     return tools;
 }
+
+static std::string jstr(const json& j, const char* key, const std::string& def = std::string()) {
+    return j.is_object() && j.contains(key) && j[key].is_string() ? j[key].get<std::string>() : def;
+}
+
+static std::string uri_encode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '/') out += static_cast<char>(c);
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
+static std::string uri_decode(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() + 0 && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            out += static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else out += s[i];
+    }
+    return out;
+}
+
+static const size_t RESOURCES_PAGE = 100;
 
 static json process_mcp_request(const json& req, Bm25Index& index) {
     if (!req.is_object() || !req.contains("method") || !req["method"].is_string()) {
@@ -1162,13 +1267,73 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
         }
         response["result"] = {
             {"protocolVersion", version},
-            {"capabilities", {{"tools", json::object()}}},
+            {"capabilities", {{"tools", json::object()}, {"resources", json::object()}, {"prompts", json::object()}}},
             {"serverInfo", {{"name","sweeks"},{"version",SWEEKS_VERSION}}}
         };
         return response;
     }
     if (method == "ping") { response["result"] = json::object(); return response; }
     if (method == "tools/list") { response["result"] = {{"tools", tools_list()}}; return response; }
+
+    if (method == "resources/list") {
+        size_t start = 0;
+        if (req.contains("params") && req["params"].is_object()) {
+            try { start = std::stoul(jstr(req["params"], "cursor", "0")); } catch (...) { start = 0; }
+        }
+        const auto docs = index.listDocs();
+        json arr = json::array();
+        const size_t end = std::min(docs.size(), start + RESOURCES_PAGE);
+        for (size_t i = std::min(start, docs.size()); i < end; ++i)
+            arr.push_back({{"uri", "sweeks://doc/" + uri_encode(docs[i])}, {"name", docs[i]}, {"mimeType", "text/plain"}});
+        response["result"] = {{"resources", arr}};
+        if (end < docs.size()) response["result"]["nextCursor"] = std::to_string(end);
+        return response;
+    }
+    if (method == "resources/templates/list") {
+        json t = {{"uriTemplate", "sweeks://doc/{id}"}, {"name", "Indexed document"},
+                  {"description", "Full text of an indexed document, by its id"}, {"mimeType", "text/plain"}};
+        response["result"] = {{"resourceTemplates", json::array({t})}};
+        return response;
+    }
+    if (method == "resources/read") {
+        const std::string uri = req.contains("params") ? jstr(req["params"], "uri") : std::string();
+        static const std::string prefix = "sweeks://doc/";
+        std::string text;
+        if (uri.compare(0, prefix.size(), prefix) != 0 || !g_store.get(uri_decode(uri.substr(prefix.size())), text))
+            return {{"jsonrpc","2.0"},{"id",id},{"error",{{"code",-32002},{"message","Resource not found"},{"data",{{"uri",uri}}}}}};
+        json c = {{"uri", uri}, {"mimeType", "text/plain"}, {"text", utf8_clean(text)}};
+        response["result"] = {{"contents", json::array({c})}};
+        return response;
+    }
+    if (method == "prompts/list") {
+        json args = json::array({
+            {{"name","question"},{"description","What to find out"},{"required",true}},
+            {{"name","collection"},{"description","Only look in this collection"},{"required",false}}});
+        json pr = {{"name","answer_from_index"},
+                   {"description","Answer a question using only the documents indexed in Sweeks, with citations"},
+                   {"arguments", args}};
+        response["result"] = {{"prompts", json::array({pr})}};
+        return response;
+    }
+    if (method == "prompts/get") {
+        const json params = req.contains("params") ? req["params"] : json::object();
+        if (jstr(params, "name") != "answer_from_index")
+            return {{"jsonrpc","2.0"},{"id",id},{"error",{{"code",-32602},{"message","Unknown prompt"}}}};
+        const json a = params.contains("arguments") ? params["arguments"] : json::object();
+        const std::string question = jstr(a, "question");
+        const std::string coll = jstr(a, "collection");
+        if (question.empty())
+            return {{"jsonrpc","2.0"},{"id",id},{"error",{{"code",-32602},{"message","Missing argument: question"}}}};
+        std::string t = "Answer the question using only what is indexed in Sweeks.\n"
+                        "1. Call sweeks_search" + (coll.empty() ? std::string() : " with collection \"" + coll + "\"") +
+                        " (put exact wording in double quotes to require it as a phrase).\n"
+                        "2. Use sweeks_get with a chunk_id to read the context around promising results.\n"
+                        "3. Answer, and cite the chunk ids you used. If the index has nothing relevant, say so.\n\n"
+                        "Question: " + question;
+        json msg = {{"role","user"},{"content",{{"type","text"},{"text",t}}}};
+        response["result"] = {{"description","Answer from the Sweeks index"}, {"messages", json::array({msg})}};
+        return response;
+    }
 
     if (method == "tools/call") {
         try {
@@ -1199,11 +1364,94 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                         is_error = true;
                         result_text = "Error: provide 'path', or both 'id' and 'text'.";
                     } else {
-                        const bool saved = commit_doc(index, id, text);
-                        result_text = "Indexed '" + id + "' (" + std::to_string(text.size()) + " bytes).";
+                        const std::string coll = jstr(args, "collection").substr(0, 100);
+                        const bool saved = commit_doc(index, id, text, nullptr, true, coll);
+                        result_text = "Indexed '" + id + "' (" + std::to_string(text.size()) + " bytes)" +
+                                      (coll.empty() ? std::string() : " in collection '" + coll + "'") + ".";
                         if (!saved) result_text += " Warning: could not write to the index log, so this document will be lost on restart.";
                     }
                 }
+            }
+            else if (tool_name == "sweeks_index_batch") {
+                if (!args.contains("documents") || !args["documents"].is_array() || args["documents"].empty()) {
+                    is_error = true; result_text = "Error: 'documents' must be a non-empty array.";
+                } else if (args["documents"].size() > 500) {
+                    is_error = true; result_text = "Error: at most 500 documents per call.";
+                } else {
+                    const std::string default_coll = jstr(args, "collection").substr(0, 100);
+                    size_t ok = 0;
+                    json errors = json::array();
+                    const auto& docs = args["documents"];
+                    for (size_t i = 0; i < docs.size(); ++i) {
+                        const json& d = docs[i];
+                        std::string did = jstr(d, "id"), dtext = jstr(d, "text");
+                        const std::string dpath = jstr(d, "path");
+                        const std::string coll = jstr(d, "collection", default_coll).substr(0, 100);
+                        if (!dpath.empty()) {
+                            std::string why;
+                            if (!read_indexable(dpath, dtext, why)) {
+                                errors.push_back({{"index", i}, {"error", "could not read text from '" + dpath + "'" + (why.empty() ? "" : " (" + why + ")")}});
+                                continue;
+                            }
+                            if (did.empty()) did = dpath;
+                        }
+                        if (did.empty() || dtext.empty()) {
+                            errors.push_back({{"index", i}, {"error", "needs 'path', or both 'id' and 'text'"}});
+                            continue;
+                        }
+                        auto prepared = Bm25Index::prepare(did, dtext, coll);
+                        commit_doc(index, did, dtext, &prepared, /*sync=*/false, coll);
+                        ++ok;
+                    }
+                    g_store.sync();
+                    json out = {{"indexed", ok}, {"failed", errors.size()}};
+                    if (!errors.empty()) out["errors"] = errors;
+                    result_text = out.dump(2);
+                    if (ok == 0) is_error = true;
+                }
+            }
+            else if (tool_name == "sweeks_get") {
+                const std::string cid = jstr(args, "chunk_id"), did = jstr(args, "id");
+                if (!cid.empty()) {
+                    const size_t hash = cid.rfind('#');
+                    size_t n = 0;
+                    bool ok = hash != std::string::npos && hash + 1 < cid.size();
+                    if (ok) { try { n = std::stoul(cid.substr(hash + 1)); } catch (...) { ok = false; } }
+                    if (!ok) { is_error = true; result_text = "Error: chunk_id must look like '<doc id>#<number>'."; }
+                    else {
+                        const size_t before = static_cast<size_t>(std::max(0, std::min(10, args.value("before", 1))));
+                        const size_t after  = static_cast<size_t>(std::max(0, std::min(10, args.value("after", 1))));
+                        const auto win = index.chunkWindow(cid.substr(0, hash), n, before, after);
+                        if (win.empty()) { is_error = true; result_text = "Not found: " + cid; }
+                        else {
+                            json chunks = json::array();
+                            std::string context;
+                            for (const auto& w : win) {
+                                chunks.push_back({{"chunk_id", w.chunk_id}, {"match", w.chunk_id == cid}, {"text", w.text}});
+                                if (!context.empty()) context += "\n\n";
+                                context += "(" + w.chunk_id + ")\n" + w.text;
+                            }
+                            result_text = json{{"doc_id", cid.substr(0, hash)}, {"chunk_id", cid},
+                                               {"chunks", chunks}, {"context", context}}.dump(2);
+                        }
+                    }
+                } else if (!did.empty()) {
+                    std::string text, coll;
+                    if (!g_store.get(did, text, &coll)) { is_error = true; result_text = "Not found: " + did; }
+                    else {
+                        size_t start = static_cast<size_t>(std::max(0, args.value("offset", 0)));
+                        const size_t limit = static_cast<size_t>(std::max(1, std::min(200000, args.value("limit", 20000))));
+                        start = std::min(start, text.size());
+                        while (start < text.size() && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) ++start;
+                        size_t end = std::min(text.size(), start + limit);
+                        while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) ++end;
+                        json out = {{"id", did}, {"collection", coll}, {"total_bytes", text.size()},
+                                    {"offset", start}, {"returned_bytes", end - start},
+                                    {"truncated", end < text.size()}, {"text", utf8_clean(text.substr(start, end - start))}};
+                        if (end < text.size()) out["next_offset"] = end;
+                        result_text = out.dump(2);
+                    }
+                } else { is_error = true; result_text = "Error: provide 'id' or 'chunk_id'."; }
             }
             else if (tool_name == "sweeks_search") {
                 const std::string q = args.value("query", std::string());
@@ -1214,6 +1462,7 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                     opts.id_contains = args.value("path_contains", std::string());
                     opts.ext         = args.value("ext", std::string());
                     opts.fuzzy       = args.value("fuzzy", true);
+                    opts.collection  = jstr(args, "collection");
                     const auto results = index.search(q, k, opts);
                     std::string context;
                     json arr = json::array();
@@ -1242,16 +1491,26 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                           {"index_file", index_path().string()},
                           {"index_file_bytes", g_store.fileSize()},
                           {"index_file_dead_bytes", g_store.deadBytes()}};
+                json cols = json::object();
+                for (const auto& kv : index.collectionCounts()) cols[kv.first.empty() ? "(default)" : kv.first] = kv.second;
+                s["collections"] = cols;
                 result_text = s.dump(2);
             }
             else if (tool_name == "sweeks_list") {
                 json arr = json::array();
-                for (const auto& d : index.listDocs()) arr.push_back(d);
+                for (const auto& d : index.listDocs(jstr(args, "collection"))) arr.push_back(d);
                 result_text = arr.dump(2);
             }
             else if (tool_name == "sweeks_clear") {
-                commit_clear(index);
-                result_text = "Index cleared.";
+                const std::string coll = jstr(args, "collection");
+                if (coll.empty()) {
+                    commit_clear(index);
+                    result_text = "Index cleared.";
+                } else {
+                    size_t n = 0;
+                    for (const auto& d : index.listDocs(coll)) if (commit_delete(index, d)) ++n;
+                    result_text = "Removed " + std::to_string(n) + " document(s) from collection '" + coll + "'.";
+                }
             }
             else {
                 return {{"jsonrpc","2.0"},{"id",id},
