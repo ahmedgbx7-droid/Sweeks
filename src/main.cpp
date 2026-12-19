@@ -8,6 +8,7 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <deque>
 #include <unordered_map>
 #include <algorithm>
 #include <cctype>
@@ -38,7 +39,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* SWEEKS_VERSION = "0.4.0";
+static constexpr const char* SWEEKS_VERSION = "0.5.0";
 static constexpr size_t      CHUNK_SIZE     = 800;   // bytes
 static constexpr size_t      CHUNK_OVERLAP  = 100;   // bytes
 static constexpr size_t      MAX_FILE_READ  = 10 * 1024 * 1024; // 10 MB
@@ -149,6 +150,21 @@ static std::string generate_token() {
     static const char* hex = "0123456789abcdef";
     std::string t;
     for (unsigned char b : buf) { t += hex[b >> 4]; t += hex[b & 15]; }
+    return t;
+}
+
+// Same as the main token but stored in ~/.sweeks/read_token (created on first use).
+static std::string load_or_create_read_token() {
+    const fs::path p = sweeks_home() / "read_token";
+    std::ifstream in(p);
+    std::string t;
+    if (in && std::getline(in, t)) {
+        t = trim(t);
+        if (t.size() >= 32) return t;
+    }
+    t = generate_token();
+    if (!write_private_file(p, t + "\n"))
+        std::cerr << "[Sweeks] WARNING: could not save the read-only token.\n";
     return t;
 }
 
@@ -1075,6 +1091,72 @@ static std::mutex g_src_mu;  // never held while calling commit_*
 static std::map<std::string, FileState> g_files;
 static std::map<std::string, std::string> g_watch_roots;  // folder -> collection it is filed under
 
+// ---------------------------------------------------------------------------
+// What Sweeks may read from disk
+//
+// 1. Protected files are never read, whoever asks (a tool call, a watched folder
+//    or the panel): key and credential files, ssh/gpg/cloud config folders,
+//    the token folders of Sweeks and Dibs, /proc, /sys, /dev. Paths are resolved
+//    first (symlinks, "..") so a link cannot point around the rule. This is a
+//    seatbelt against leaking secrets into the index, not a sandbox.
+// 2. Paths given by an AI client (sweeks_index "path") must also be inside an
+//    allowed folder: a --allow-path folder or a watched folder. When none of
+//    those exist, any non-protected path is allowed (the old behaviour).
+// ---------------------------------------------------------------------------
+static std::vector<std::string> g_allow_paths;  // canonical folders from --allow-path / SWEEKS_ALLOW_PATHS
+
+static bool path_within(const std::string& path, const std::string& root) {
+    if (root.empty()) return false;
+    if (path == root) return true;
+    const std::string prefix = root.back() == '/' ? root : root + "/";
+    return path.compare(0, prefix.size(), prefix) == 0;
+}
+
+static bool path_is_sensitive(const std::string& canon) {
+    static const char* const dirs[] = {".ssh", ".gnupg", ".aws", ".kube", ".docker", ".dibs", ".dibs-github",
+                                       ".sweeks", ".password-store"};
+    static const char* const names[] = {".netrc", ".git-credentials", ".npmrc", ".pypirc", "id_rsa", "id_dsa",
+                                        "id_ecdsa", "id_ed25519", "shadow", "master.passwd"};
+    static const char* const exts[] = {".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks", ".keystore", ".gpg", ".asc"};
+    for (const char* r : {"/proc", "/sys", "/dev"}) if (path_within(canon, r)) return true;
+    std::error_code ec;
+    const fs::path home = fs::canonical(sweeks_home(), ec);
+    if (!ec && path_within(canon, home.string())) return true;
+    const fs::path fp(canon);
+    for (const auto& part : fp) {
+        const std::string c = part.string();
+        for (const char* d : dirs) if (c == d) return true;
+    }
+    const std::string name = fp.filename().string();
+    if (name == ".env" || name.compare(0, 5, ".env.") == 0) return true;
+    for (const char* n : names) if (name == n) return true;
+    std::string ext = fp.extension().string();
+    for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (const char* e : exts) if (ext == e) return true;
+    return false;
+}
+
+// For paths named by an AI client. Fills `why` when refused.
+static bool tool_path_allowed(const std::string& raw, std::string& why) {
+    std::error_code ec;
+    const fs::path canon = fs::canonical(raw, ec);
+    if (ec) { why = "file not found"; return false; }
+    if (path_is_sensitive(canon.string())) { why = "protected path"; return false; }
+    std::vector<std::string> roots = g_allow_paths;
+    {
+        std::lock_guard<std::mutex> lock(g_src_mu);
+        for (const auto& r : g_watch_roots) roots.push_back(r.first);
+    }
+    if (roots.empty()) return true;
+    for (const auto& r : roots) {
+        std::error_code rec;
+        const fs::path rc = fs::canonical(r, rec);
+        if (!rec && path_within(canon.string(), rc.string())) return true;
+    }
+    why = "outside the folders Sweeks may read, see --allow-path";
+    return false;
+}
+
 static bool commit_doc(Bm25Index& index, const std::string& id, const std::string& text,
                        Bm25Index::PreparedDoc* prepared = nullptr, bool sync = true,
                        const std::string& collection = std::string()) {
@@ -1144,7 +1226,11 @@ static json tool_definition(const std::string& name, const std::string& descript
     return {{"name", name}, {"description", description}, {"inputSchema", std::move(schema)}};
 }
 
-static json tools_list() {
+static bool is_write_tool(const std::string& name) {
+    return name == "sweeks_index" || name == "sweeks_index_batch" || name == "sweeks_delete" || name == "sweeks_clear";
+}
+
+static json tools_list(bool can_write = true) {
     json tools = json::array();
 
     tools.push_back(tool_definition("sweeks_index",
@@ -1214,6 +1300,11 @@ static json tools_list() {
             {"collection", {{"type","string"},{"description","Only remove this collection"}}}
         }}}));
 
+    if (!can_write) {
+        json readable = json::array();
+        for (const auto& t : tools) if (!is_write_tool(t["name"].get<std::string>())) readable.push_back(t);
+        return readable;
+    }
     return tools;
 }
 
@@ -1245,7 +1336,7 @@ static std::string uri_decode(const std::string& s) {
 
 static const size_t RESOURCES_PAGE = 100;
 
-static json process_mcp_request(const json& req, Bm25Index& index) {
+static json process_mcp_request(const json& req, Bm25Index& index, bool can_write = true) {
     if (!req.is_object() || !req.contains("method") || !req["method"].is_string()) {
         return {{"jsonrpc","2.0"},{"id",req.value("id", json(nullptr))},
                 {"error",{{"code",-32600},{"message","Invalid Request"}}}};
@@ -1273,7 +1364,7 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
         return response;
     }
     if (method == "ping") { response["result"] = json::object(); return response; }
-    if (method == "tools/list") { response["result"] = {{"tools", tools_list()}}; return response; }
+    if (method == "tools/list") { response["result"] = {{"tools", tools_list(can_write)}}; return response; }
 
     if (method == "resources/list") {
         size_t start = 0;
@@ -1342,6 +1433,11 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
             const auto& params = req["params"];
             const std::string tool_name = params["name"].get<std::string>();
             const json args = params.value("arguments", json::object());
+            if (!can_write && is_write_tool(tool_name)) {
+                return {{"jsonrpc","2.0"},{"id",id},
+                        {"result", {{"content", text_content("Error: this connection uses the read-only token, so '" + tool_name + "' is not allowed.")},
+                                    {"isError", true}}}};
+            }
 
             std::string result_text; bool is_error = false;
 
@@ -1350,7 +1446,7 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                 if (args.contains("path") && args["path"].is_string()) {
                     const std::string p = args["path"].get<std::string>();
                     std::string why;
-                    if (!read_indexable(p, text, why)) {
+                    if (!tool_path_allowed(p, why) || !read_indexable(p, text, why)) {
                         is_error = true;
                         result_text = "Error: could not read any text from '" + p + "'" +
                                       (why.empty() ? "." : " (" + why + ").");
@@ -1389,7 +1485,7 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                         const std::string coll = jstr(d, "collection", default_coll).substr(0, 100);
                         if (!dpath.empty()) {
                             std::string why;
-                            if (!read_indexable(dpath, dtext, why)) {
+                            if (!tool_path_allowed(dpath, why) || !read_indexable(dpath, dtext, why)) {
                                 errors.push_back({{"index", i}, {"error", "could not read text from '" + dpath + "'" + (why.empty() ? "" : " (" + why + ")")}});
                                 continue;
                             }
@@ -1536,6 +1632,7 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
 
 struct Settings {
     std::string token;
+    std::string read_token;     // optional second token that can only search and read
     std::string tunnel_token;   // Cloudflare named-tunnel token
     std::string public_host;    // hostname of that named tunnel
     std::string ngrok_domain;   // ngrok static domain
@@ -1571,13 +1668,61 @@ static void note_client(const httplib::Request& req, const json& request) {
     } catch (...) {}
 }
 
-static bool is_authorized_mcp(const httplib::Request& req, const std::string& token) {
-    if (token.empty()) return false;
+enum class Role { None, Read, Write };
+
+// Write token -> everything; read token (if configured) -> search and read only.
+static Role authorize_mcp(const httplib::Request& req, const Settings& st) {
+    std::string given;
     const std::string auth = req.get_header_value("Authorization");
-    if (auth.rfind("Bearer ", 0) == 0 && safe_equals(auth.substr(7), token)) return true;
     static const std::string prefix = "/mcp/";
-    if (req.path.rfind(prefix, 0) == 0 && safe_equals(req.path.substr(prefix.size()), token)) return true;
-    return false;
+    if (auth.rfind("Bearer ", 0) == 0) given = auth.substr(7);
+    else if (req.path.rfind(prefix, 0) == 0) given = req.path.substr(prefix.size());
+    if (given.empty()) return Role::None;
+    // Both comparisons always run, so timing does not say which token was close.
+    const bool is_write = !st.token.empty() && safe_equals(given, st.token);
+    const bool is_read  = !st.read_token.empty() && safe_equals(given, st.read_token);
+    if (is_write) return Role::Write;
+    if (is_read) return Role::Read;
+    return Role::None;
+}
+
+// 10 failed logins in 60 s from one address block that address for the rest of the window.
+// Behind a tunnel every request comes from 127.0.0.1, so the address the tunnel reports
+// is used then (only when the request really arrives from this device).
+static std::mutex g_fail_mu;
+static std::map<std::string, std::deque<long long>> g_fail_log;
+static const size_t MAX_FAILURES = 10;
+static const long long FAIL_WINDOW = 60;
+
+static std::string attempt_key(const httplib::Request& req) {
+    const std::string remote = req.remote_addr;
+    if (remote == "127.0.0.1" || remote == "::1") {
+        std::string fwd = req.get_header_value("X-Forwarded-For");
+        if (fwd.empty()) fwd = req.get_header_value("CF-Connecting-IP");
+        const size_t comma = fwd.find(',');
+        if (comma != std::string::npos) fwd = fwd.substr(0, comma);
+        fwd = trim(fwd);
+        if (!fwd.empty() && fwd.size() <= 64) return fwd;
+    }
+    return remote;
+}
+
+static bool too_many_failures(const std::string& key) {
+    std::lock_guard<std::mutex> lock(g_fail_mu);
+    auto it = g_fail_log.find(key);
+    if (it == g_fail_log.end()) return false;
+    const long long now = unix_now();
+    while (!it->second.empty() && now - it->second.front() > FAIL_WINDOW) it->second.pop_front();
+    if (it->second.empty()) { g_fail_log.erase(it); return false; }
+    return it->second.size() >= MAX_FAILURES;
+}
+
+static void note_failure(const std::string& key) {
+    std::lock_guard<std::mutex> lock(g_fail_mu);
+    if (g_fail_log.size() > 2000) g_fail_log.clear();  // bounded memory under a flood
+    auto& q = g_fail_log[key];
+    q.push_back(unix_now());
+    while (q.size() > MAX_FAILURES) q.pop_front();
 }
 
 static std::string host_without_port(std::string h) {
@@ -1659,6 +1804,11 @@ static bool file_state_of(const fs::path& p, FileState& st) {
 static bool read_indexable(const fs::path& p, std::string& text, std::string& why) {
     const std::string ext = sweeks_extract::lower_ascii(p.extension().string());
     std::error_code ec;
+    {
+        const fs::path canon = fs::canonical(p, ec);
+        if (!ec && path_is_sensitive(canon.string())) { why = "protected path"; return false; }
+        ec.clear();
+    }
     const auto size = fs::file_size(p, ec);
     if (ec) return false;
     const uintmax_t limit = sweeks_extract::is_rich_ext(ext) ? 50u * 1024 * 1024 : MAX_FILE_READ;
@@ -2232,6 +2382,8 @@ static void print_help() {
         "  --port <n>             Port (default 8080)\n"
         "  --token <secret>       Use your own access token (min 16 chars)\n"
         "  --reset-token          Generate a new saved token\n"
+        "  --read-token <t|auto>  Second token that can only search and read ('auto' saves one)\n"
+        "  --allow-path <folder>  Only let AI clients index files inside these folders (repeatable)\n"
         "  --tunnel-token <tok>   Cloudflare named-tunnel token\n"
         "  --public-host <host>   Hostname of that tunnel\n"
         "  --ngrok-domain <host>  ngrok static domain\n"
@@ -2240,7 +2392,8 @@ static void print_help() {
         "  --watch-interval <s>   Seconds between checks of watched folders (default 5)\n"
         "\n"
         "MCP endpoint: http://<host>:<port>/mcp/<token>\n"
-        "Env: SWEEKS_HOST, SWEEKS_PORT, SWEEKS_TOKEN, SWEEKS_HOME, SWEEKS_TUNNEL_TOKEN,\n"
+        "Env: SWEEKS_HOST, SWEEKS_PORT, SWEEKS_TOKEN, SWEEKS_READ_TOKEN, SWEEKS_ALLOW_PATHS (a:b:c),\n"
+        "     SWEEKS_HOME, SWEEKS_TUNNEL_TOKEN,\n"
         "     SWEEKS_PUBLIC_HOST, SWEEKS_NGROK_DOMAIN\n";
 }
 
@@ -2260,6 +2413,19 @@ int main(int argc, char** argv) {
     st.ngrok_domain = normalize_host(st.ngrok_domain);
 
     std::string explicit_token = env_string("SWEEKS_TOKEN");
+    std::string read_token_arg = env_string("SWEEKS_READ_TOKEN");
+    std::vector<std::string> cli_allow;
+    {
+        const std::string env_allow = env_string("SWEEKS_ALLOW_PATHS");
+        size_t start = 0;
+        while (start <= env_allow.size() && !env_allow.empty()) {
+            const size_t colon = env_allow.find(':', start);
+            const std::string part = env_allow.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
+            if (!part.empty()) cli_allow.push_back(part);
+            if (colon == std::string::npos) break;
+            start = colon + 1;
+        }
+    }
     bool rotate_token = false;
     bool save_cfg = false;
 
@@ -2280,6 +2446,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--token" && i + 1 < argc) explicit_token = argv[++i];
         else if (a == "--reset-token") rotate_token = true;
+        else if (a == "--read-token" && i + 1 < argc) read_token_arg = argv[++i];
+        else if (a == "--allow-path" && i + 1 < argc) cli_allow.push_back(argv[++i]);
         else if (a == "--watch" && i + 1 < argc) cli_watch.push_back(argv[++i]);
         else if (a == "--watch-interval" && i + 1 < argc) {
             try { g_watch_interval = std::max(1, std::stoi(argv[++i])); }
@@ -2317,6 +2485,23 @@ int main(int argc, char** argv) {
     } else {
         st.token = load_or_create_token(rotate_token);
     }
+    if (!read_token_arg.empty()) {
+        if (read_token_arg == "auto") st.read_token = load_or_create_read_token();
+        else if (read_token_arg.size() < 16) {
+            std::cerr << "[Sweeks] --read-token must be at least 16 chars (or 'auto').\n";
+            return 1;
+        } else st.read_token = read_token_arg;
+        if (st.read_token == st.token) {
+            std::cerr << "[Sweeks] the read-only token must differ from the main token.\n";
+            return 1;
+        }
+    }
+    for (const auto& a : cli_allow) {
+        std::error_code aec;
+        const fs::path canon = fs::canonical(a, aec);
+        if (aec || !fs::is_directory(canon, aec)) { std::cerr << "[Sweeks] --allow-path: not a folder: " << a << "\n"; continue; }
+        g_allow_paths.push_back(canon.string());
+    }
 
     Bm25Index index;
     load_index(index);
@@ -2351,14 +2536,21 @@ int main(int argc, char** argv) {
                             "application/json; charset=utf-8");
         };
         if (req.has_header("Origin")) { reject(403, "Browser requests not allowed"); return; }
-        if (!is_authorized_mcp(req, st.token)) { reject(401, "Unauthorized"); return; }
+        const std::string attempt = attempt_key(req);
+        if (too_many_failures(attempt)) {
+            res.set_header("Retry-After", "60");
+            reject(429, "Too many failed attempts. Try again in a minute.");
+            return;
+        }
+        const Role role = authorize_mcp(req, st);
+        if (role == Role::None) { note_failure(attempt); reject(401, "Unauthorized"); return; }
         if (req.get_header_value("Content-Type").rfind("application/json", 0) != 0) {
             reject(415, "Content-Type must be application/json"); return;
         }
         try {
             const json request = json::parse(req.body);
             note_client(req, request);
-            const json response = process_mcp_request(request, index);
+            const json response = process_mcp_request(request, index, role == Role::Write);
             if (response.is_null()) { res.status = 202; res.set_content("", "application/json"); return; }
             res.set_content(response.dump(), "application/json; charset=utf-8");
         } catch (const json::exception&) {
@@ -2391,6 +2583,10 @@ int main(int argc, char** argv) {
     ui_row("Internet", want_tunnel == 1 ? "ON   (opening tunnel...)" : "OFF");
     ui_row("MCP URL", "http://" + shown_host + ":" + std::to_string(port) + "/mcp/" + st.token);
     ui_row("Token", st.token);
+    if (!st.read_token.empty()) ui_row("Read token", st.read_token + "  (search and read only)");
+    ui_row("Read access", g_allow_paths.empty() && g_watch_roots.empty()
+                              ? std::string("any file except protected ones (see --allow-path)")
+                              : std::string("only allowed and watched folders"));
     ui_row("Index", index_path().string());
     std::cout << "  " << UI_LINE << "\n"
               << "  The MCP URL (with token) is for the AI client only.\n\n" << std::flush;
@@ -2504,7 +2700,10 @@ int main(int argc, char** argv) {
             if (!pub.empty()) std::cout << "  " << pub << "  (public)\n";
             else if (want_tunnel == 1) std::cout << "  public link is still starting\n";
         }
-        else if (cmd == "token") std::cout << "  " << st.token << "\n";
+        else if (cmd == "token") {
+            std::cout << "  " << st.token << "\n";
+            if (!st.read_token.empty()) std::cout << "  " << st.read_token << "  (read-only)\n";
+        }
         else std::cout << "  Unknown command '" << cmd << "'. Type 'help'.\n";
         std::cout << std::flush;
     }

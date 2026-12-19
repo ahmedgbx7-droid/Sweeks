@@ -2,7 +2,7 @@
 
 # Sweeks 🧭
 
-**v0.4.0** — Lightweight MCP RAG server written in C++
+**v0.5.0** — Lightweight MCP RAG server written in C++
 
 > One binary. One index file. Zero runtime dependencies.
 
@@ -40,7 +40,7 @@ custom agents) can talk to it without extra glue.
 
 | Field | Value |
 |---|---|
-| **Version** | `0.4.0` |
+| **Version** | `0.5.0` |
 | **Stability** | pre-release — public API may change before `1.0` |
 | **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
 | **Platforms** | Linux · macOS · Termux (Android) |
@@ -179,3 +179,39 @@ itself, so start Sweeks on another port: the extension expects `8090` (change it
 with `SWEEKS_PORT`, and `SWEEKS_HOST` if Sweeks runs elsewhere). The token is read
 from `~/.sweeks/token` (or `SWEEKS_TOKEN`) and handed to `curl` on stdin, so it
 never appears in the process list.
+
+## Security notes
+
+Sweeks gives whoever holds the token read access to everything you index, so
+treat the MCP URL like a password.
+
+- **Tokens.** The main token can do everything. `--read-token auto` (or
+  `--read-token <secret>`, `SWEEKS_READ_TOKEN`) adds a second token that can only
+  search and read: write tools are hidden from its `tools/list` and refused if
+  called. Give that one to clients that should not change the index. Prefer the
+  `SWEEKS_TOKEN` environment variable over `--token`: command-line arguments are
+  visible to other processes on the device.
+- **Failed logins.** 10 wrong tokens from one address in 60 seconds lock that
+  address out (HTTP 429) for the rest of the window. Behind a tunnel the address
+  the tunnel reports is used.
+- **Browsers.** Any request with an `Origin` header is refused.
+- **What a client can make Sweeks read.** These are never read, whoever asks (a
+  tool call, a watched folder or the panel): key and credential files (`.env`,
+  `*.pem`, `*.key`, `id_rsa`, `.netrc`, ...), `.ssh`, `.gnupg`, `.aws`, `.kube`,
+  `.docker`, the Sweeks and Dibs token folders, `/proc`, `/sys`, `/dev`. Paths
+  are resolved first, so `..` and symlinks cannot go around the rule. Files an AI
+  client asks Sweeks to index with `path` must also be inside a folder given with
+  `--allow-path` (repeatable, or `SWEEKS_ALLOW_PATHS=a:b`) or a watched folder.
+  With neither, any file that is not protected is allowed, so on a public link
+  set `--allow-path`. The protected list is a seatbelt against leaking secrets
+  into the index, not a sandbox: keep other secrets out of folders you index.
+- **Network.** By default Sweeks listens on `127.0.0.1` only. `--remote` opens it
+  to your Wi-Fi over plain HTTP; `--tunnel` adds a public HTTPS link.
+
+## Tests
+
+`bash tests/smoke.sh` starts real servers on a free port and checks search,
+indexing, persistence and crash recovery, folder sync, authentication,
+read-only tokens, protected paths and the login limit. It needs a built
+`build/sweeks`, `curl` and `python3`. The same script runs in GitHub Actions on
+every push (`.github/workflows/ci.yml`).
