@@ -2,7 +2,7 @@
 
 # Sweeks 🧭
 
-**v0.1.0** — Lightweight MCP RAG server written in C++
+**v0.2.0** — Lightweight MCP RAG server written in C++
 
 > One binary. One index file. Zero runtime dependencies.
 
@@ -40,7 +40,7 @@ custom agents) can talk to it without extra glue.
 
 | Field | Value |
 |---|---|
-| **Version** | `0.1.0` |
+| **Version** | `0.2.0` |
 | **Stability** | pre-release — public API may change before `1.0` |
 | **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
 | **Platforms** | Linux · macOS · Termux (Android) |
@@ -60,8 +60,24 @@ will not be removed.
 - **UTF-8 aware chunking** — documents are split into ~800-byte chunks with
   100-byte overlap. Chunk boundaries respect word breaks **and** multi-byte
   UTF-8 sequences (Arabic, Chinese, emoji, etc.).
-- **Persistent index** — every mutation is written to `~/.sweeks/index.json`.
+- **Persistent index** — every mutation is appended to `~/.sweeks/docs.jsonl`
+  (one line per change, so saving costs the size of that document, not of the
+  whole corpus). The log is compacted automatically when it is mostly dead data.
+  An `index.json` from an older version is imported once on first start.
   Restart the server and your corpus is still there.
+- **More than plain text** — `.html`, `.docx` and text-based `.pdf` files are
+  converted to text (built in, no libraries). Scanned or custom-encoded PDFs
+  have no extractable text and are skipped with a message; there is no OCR.
+- **Folders stay in sync** — `index <folder>` only reads files that changed
+  since last time, and removes documents whose file is gone. `watch <folder>`
+  (or `--watch <folder>`) keeps a folder in sync automatically (checked every
+  5 s, change with `--watch-interval`); watched folders are remembered across
+  restarts and catch up on changes made while Sweeks was off.
+- **`.sweeksignore`** — put one in an indexed folder (or `~/.sweeks/ignore` for
+  every folder). gitignore-style: `secret/`, `*.log`, `/build`, `!keep.log`.
+  Defaults skip `.git`, `node_modules`, `build`, images, archives, binaries.
+- **Structure-aware chunks** — markdown is cut at headings and source code at
+  top-level definitions, so a function stays in one chunk when it fits.
 - **Token auth** — every request must carry a token, either as
   `Authorization: Bearer <token>` or embedded in the URL: `/mcp/<token>`.
 - **Single binary** — one `sweeks` executable, no runtime, no Python, no Node.
@@ -92,6 +108,13 @@ Any option is passed straight to Sweeks:
 ```
 
 The first build needs internet and takes a few minutes on a phone.
+
+On start, Sweeks asks two questions: allow other devices on your Wi-Fi, and open
+a public HTTPS link (a Cloudflare quick tunnel, the same way Dibs does it; on
+Termux it offers to install `cloudflared` for you). Skip the questions with
+`--local`, `--remote`, `--tunnel` or `--no-tunnel`. A fixed public link needs
+`--ngrok-domain <domain>` or a named tunnel (`--tunnel-token`, `--public-host`);
+see `./run.sh --help`.
 
 ---
 

@@ -28,13 +28,17 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <sys/wait.h>
+#include <cerrno>
+#include <regex>
 #include <nlohmann/json.hpp>
 #include <httplib.h>
+#include "extract.hpp"
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* SWEEKS_VERSION = "0.1.2";
+static constexpr const char* SWEEKS_VERSION = "0.2.0";
 static constexpr size_t      CHUNK_SIZE     = 800;   // bytes
 static constexpr size_t      CHUNK_OVERLAP  = 100;   // bytes
 static constexpr size_t      MAX_FILE_READ  = 10 * 1024 * 1024; // 10 MB
@@ -301,11 +305,19 @@ static std::string stem_arabic(std::u32string w) {
         }
     }
     // A lone leading و (and) is only removed when 4+ letters remain: وزن / وقت stay intact.
-    if (!stripped && w.size() >= 5 && w[0] == U'و') w.erase(0, 1);
+    if (!stripped && w.size() >= 5 && w[0] == U'و') { w.erase(0, 1); stripped = true; }
+
+    // One-letter prefixes (ب ل ك ف س) are NOT stripped on their own: they are
+    // often root letters (كتاب, سيبراني, بالأمس-style words), and stripping them
+    // made كتاب and كتابها stem differently. They are only handled together with
+    // ال in the list above. A leftover article after a lone و is removed here.
+    if (stripped && w.size() >= 5 && u32_has_prefix(w, U"ال")) w.erase(0, 2);
 
     // A word that still starts with ال (too short to strip it, like الله) is left alone.
     const bool short_with_article = !stripped && u32_has_prefix(w, U"ال");
-    static const std::u32string suffixes[] = { U"ها", U"ان", U"ات", U"ون", U"ين", U"يه", U"ه", U"ي" };
+    static const std::u32string suffixes[] = {
+        U"تين", U"تان", U"ها", U"هم", U"هن", U"كم", U"نا", U"ان", U"ات", U"ون", U"ين",
+        U"وا", U"ته", U"تي", U"يه", U"ه", U"ي" };
     for (const auto& s : suffixes) {
         if (short_with_article) break;
         if (u32_has_suffix(w, s) && w.size() >= s.size() + 3) {
@@ -338,24 +350,54 @@ struct SearchResult {
     double score = 0;
 };
 
+struct SearchOptions {
+    std::string id_contains;  // keep only documents whose id contains this text (case-insensitive)
+    std::string ext;          // keep only documents whose id ends with this extension
+    bool fuzzy = true;        // match close spellings of words not in the index
+};
+
 class Bm25Index {
 public:
     Bm25Index(double k1 = 1.5, double b = 0.75) : m_k1(k1), m_b(b) {}
 
-    void addDocument(const std::string& doc_id, const std::string& text) {
-        std::lock_guard<std::mutex> lock(m_mu);
-        auto existing = m_doc_chunks.find(doc_id);
-        if (existing != m_doc_chunks.end()) {
-            for (size_t idx : existing->second) m_chunks[idx].deleted = true;
-            m_dead += existing->second.size();
-            m_doc_chunks.erase(existing);
-        }
-        m_doc_texts.erase(doc_id);
-        compactIfNeeded();
-        if (text.empty()) return;
+    // A document already split into chunks and tokenized. Building it needs no lock,
+    // so several threads can prepare documents while one at a time commits them.
+    struct PreparedDoc {
+        std::string id;
+        std::vector<Chunk> chunks;
+    };
 
-        const auto pieces = chunkText(text, CHUNK_SIZE, CHUNK_OVERLAP);
-        auto& doc_chunks = m_doc_chunks[doc_id];
+    // Markdown and source code are cut at headings / top-level definitions and the
+    // blocks are packed up to CHUNK_SIZE, so a function is not split in the middle
+    // when it fits. Everything else (and oversized blocks) uses the plain chunker.
+    static std::vector<std::string> chunkDocument(const std::string& id, const std::string& text) {
+        const auto blocks = sweeks_extract::structural_blocks(id, text);
+        if (blocks.size() < 2) return chunkText(text, CHUNK_SIZE, CHUNK_OVERLAP);
+        std::vector<std::string> out;
+        std::string cur;
+        auto flush = [&]() {
+            if (cur.find_first_not_of(" \t\r\n") != std::string::npos) out.push_back(cur);
+            cur.clear();
+        };
+        for (const auto& b : blocks) {
+            if (b.size() > CHUNK_SIZE) {
+                flush();
+                for (auto& p : chunkText(b, CHUNK_SIZE, CHUNK_OVERLAP)) out.push_back(std::move(p));
+                continue;
+            }
+            if (!cur.empty() && cur.size() + b.size() > CHUNK_SIZE) flush();
+            cur += b;
+        }
+        flush();
+        return out;
+    }
+
+    static PreparedDoc prepare(const std::string& doc_id, const std::string& text) {
+        PreparedDoc d;
+        d.id = doc_id;
+        if (text.empty()) return d;
+        const auto pieces = chunkDocument(doc_id, text);
+        d.chunks.reserve(pieces.size());
         for (size_t i = 0; i < pieces.size(); ++i) {
             Chunk c;
             c.doc_id   = doc_id;
@@ -364,13 +406,35 @@ public:
             const auto tokens = tokenize(pieces[i]);
             c.length = static_cast<int>(tokens.size());
             for (const auto& t : tokens) c.term_freq[t]++;
+            d.chunks.push_back(std::move(c));
+        }
+        return d;
+    }
+
+    // Adds a prepared document, replacing any older version with the same id.
+    void commit(PreparedDoc&& d) {
+        std::lock_guard<std::mutex> lock(m_mu);
+        auto existing = m_doc_chunks.find(d.id);
+        if (existing != m_doc_chunks.end()) {
+            for (size_t idx : existing->second) m_chunks[idx].deleted = true;
+            m_dead += existing->second.size();
+            m_doc_chunks.erase(existing);
+        }
+        compactIfNeeded();
+        if (d.chunks.empty()) return;
+
+        auto& doc_chunks = m_doc_chunks[d.id];
+        for (auto& c : d.chunks) {
             const size_t idx = m_chunks.size();
             m_chunks.push_back(std::move(c));
             doc_chunks.push_back(idx);
             for (const auto& kv : m_chunks[idx].term_freq)
                 m_postings[kv.first].push_back(idx);
         }
-        m_doc_texts[doc_id] = text;
+    }
+
+    void addDocument(const std::string& doc_id, const std::string& text) {
+        commit(prepare(doc_id, text));
     }
 
     bool removeDocument(const std::string& doc_id) {
@@ -380,7 +444,6 @@ public:
         for (size_t idx : it->second) m_chunks[idx].deleted = true;
         m_dead += it->second.size();
         m_doc_chunks.erase(it);
-        m_doc_texts.erase(doc_id);
         compactIfNeeded();
         return true;
     }
@@ -390,15 +453,28 @@ public:
         m_chunks.clear();
         m_postings.clear();
         m_doc_chunks.clear();
-        m_doc_texts.clear();
         m_dead = 0;
     }
 
-    std::vector<SearchResult> search(const std::string& query, int top_k) const {
+    // Searches the index. Quoted parts of the query ("like this") are phrases:
+    // a chunk must contain their words next to each other, in order. Query words
+    // that do not exist in the index are matched to close spellings (fuzzy) at a
+    // lower weight. opts can restrict results to some documents.
+    std::vector<SearchResult> search(const std::string& query, int top_k,
+                                     const SearchOptions& opts = SearchOptions()) const {
         std::lock_guard<std::mutex> lock(m_mu);
         std::vector<SearchResult> results;
-        auto q_tokens = tokenize(query);
-        if (q_tokens.empty()) q_tokens = tokenize(query, false);  // query was only stopwords
+
+        std::string rest;
+        std::vector<std::vector<std::string>> phrases;
+        splitQuery(query, rest, phrases);
+
+        auto q_tokens = tokenize(rest);
+        for (const auto& ph : phrases) q_tokens.insert(q_tokens.end(), ph.begin(), ph.end());
+        if (q_tokens.empty()) {  // query was only stopwords
+            q_tokens = tokenize(rest, false);
+            for (const auto& ph : phrases) q_tokens.insert(q_tokens.end(), ph.begin(), ph.end());
+        }
         if (q_tokens.empty()) return results;
 
         std::unordered_map<std::string, int> q_tf;
@@ -409,9 +485,18 @@ public:
         if (N == 0) return results;
         const double avgdl = total_len / N;
 
-        std::unordered_map<size_t, double> scores;
+        // Terms to score: (term, weight). Unknown terms are replaced by close spellings.
+        std::vector<std::pair<std::string, double>> terms;
         for (const auto& kv : q_tf) {
-            const std::string& t = kv.first;
+            if (liveDf(kv.first) > 0) { terms.push_back({kv.first, double(kv.second)}); continue; }
+            if (!opts.fuzzy) continue;
+            for (const auto& near : fuzzyMatches(kv.first))
+                terms.push_back({near.first, kv.second * near.second});
+        }
+
+        std::unordered_map<size_t, double> scores;
+        for (const auto& tw : terms) {
+            const std::string& t = tw.first;
             auto it = m_postings.find(t);
             if (it == m_postings.end()) continue;
             int df = 0;
@@ -421,12 +506,26 @@ public:
             for (size_t idx : it->second) {
                 const auto& c = m_chunks[idx];
                 if (c.deleted) continue;
+                if (!matchesFilter(c, opts)) continue;
                 auto tf_it = c.term_freq.find(t);
                 if (tf_it == c.term_freq.end()) continue;
                 const double tf   = tf_it->second;
                 const double norm = 1.0 - m_b + m_b * c.length / avgdl;
                 const double score = idf * (tf * (m_k1 + 1.0)) / (tf + m_k1 * norm);
-                scores[idx] += score * kv.second;
+                scores[idx] += score * tw.second;
+            }
+        }
+
+        // Phrases are hard requirements; chunks that contain all of them get a bonus.
+        if (!phrases.empty()) {
+            for (auto it = scores.begin(); it != scores.end();) {
+                const auto chunk_tokens = tokenize(m_chunks[it->first].text);
+                bool all = true;
+                for (const auto& ph : phrases) {
+                    if (!containsSequence(chunk_tokens, ph)) { all = false; break; }
+                }
+                if (all) { it->second *= 1.5; ++it; }
+                else it = scores.erase(it);
             }
         }
 
@@ -462,12 +561,105 @@ public:
         std::sort(out.begin(), out.end());
         return out;
     }
-    std::map<std::string, std::string> snapshot() const {
-        std::lock_guard<std::mutex> lock(m_mu);
-        return m_doc_texts;
-    }
 
 private:
+    // Separates "quoted phrases" from the rest of the query. Phrases are returned
+    // as token lists (same normalization as the index). An unclosed quote is
+    // treated as an ordinary word list.
+    static void splitQuery(const std::string& q, std::string& rest,
+                           std::vector<std::vector<std::string>>& phrases) {
+        size_t i = 0;
+        while (i < q.size()) {
+            if (q[i] == '"') {
+                const size_t close = q.find('"', i + 1);
+                if (close == std::string::npos) { rest += q.substr(i + 1); break; }
+                const auto toks = tokenize(q.substr(i + 1, close - i - 1));
+                if (toks.size() >= 2) phrases.push_back(toks);
+                else if (toks.size() == 1) rest += " " + q.substr(i + 1, close - i - 1);
+                rest += ' ';
+                i = close + 1;
+            } else {
+                rest += q[i++];
+            }
+        }
+    }
+
+    static bool containsSequence(const std::vector<std::string>& hay,
+                                 const std::vector<std::string>& needle) {
+        if (needle.empty() || hay.size() < needle.size()) return false;
+        for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+            size_t j = 0;
+            while (j < needle.size() && hay[i + j] == needle[j]) ++j;
+            if (j == needle.size()) return true;
+        }
+        return false;
+    }
+
+    static bool matchesFilter(const Chunk& c, const SearchOptions& o) {
+        if (!o.id_contains.empty() &&
+            to_lower(c.doc_id).find(to_lower(o.id_contains)) == std::string::npos) return false;
+        if (!o.ext.empty()) {
+            std::string e = to_lower(o.ext);
+            if (e[0] != '.') e = "." + e;
+            const std::string id = to_lower(c.doc_id);
+            if (id.size() < e.size() || id.compare(id.size() - e.size(), e.size(), e) != 0) return false;
+        }
+        return true;
+    }
+
+    int liveDf(const std::string& term) const {
+        auto it = m_postings.find(term);
+        if (it == m_postings.end()) return 0;
+        int df = 0;
+        for (size_t idx : it->second) if (!m_chunks[idx].deleted) df++;
+        return df;
+    }
+
+    // Levenshtein distance on code points, giving up above max_d.
+    static int editDistance(const std::u32string& a, const std::u32string& b, int max_d) {
+        const int n = static_cast<int>(a.size()), m = static_cast<int>(b.size());
+        if (std::abs(n - m) > max_d) return max_d + 1;
+        std::vector<int> prev(m + 1), cur(m + 1);
+        for (int j = 0; j <= m; ++j) prev[j] = j;
+        for (int i = 1; i <= n; ++i) {
+            cur[0] = i;
+            int row_min = cur[0];
+            for (int j = 1; j <= m; ++j) {
+                const int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+                row_min = std::min(row_min, cur[j]);
+            }
+            if (row_min > max_d) return max_d + 1;
+            std::swap(prev, cur);
+        }
+        return prev[m];
+    }
+
+    // Close spellings of a term that is not in the index. Short words (< 4 letters)
+    // are never fuzzed; 4-8 letters allow one edit, longer words two. Returns at
+    // most 5 (term, weight) pairs, weight 0.6 for one edit and 0.35 for two,
+    // preferring terms that appear in more chunks.
+    std::vector<std::pair<std::string, double>> fuzzyMatches(const std::string& term) const {
+        const std::u32string t = utf8_decode(term);
+        if (t.size() < 4) return {};
+        const int max_d = t.size() >= 9 ? 2 : 1;
+        struct Cand { std::string term; int dist; size_t df; };
+        std::vector<Cand> cands;
+        for (const auto& kv : m_postings) {
+            const std::string& v = kv.first;
+            if (v.size() > term.size() + 2 * max_d || term.size() > v.size() + 2 * max_d) continue;
+            const int d = editDistance(t, utf8_decode(v), max_d);
+            if (d >= 1 && d <= max_d) cands.push_back({v, d, kv.second.size()});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            return a.dist != b.dist ? a.dist < b.dist : a.df > b.df;
+        });
+        std::vector<std::pair<std::string, double>> out;
+        for (size_t i = 0; i < cands.size() && i < 5; ++i)
+            out.push_back({cands[i].term, cands[i].dist == 1 ? 0.6 : 0.35});
+        return out;
+    }
+
     // Splits text into lowercase, Arabic-normalized, lightly stemmed terms.
     // Works on code points, so Arabic punctuation (، ؛ ؟) separates words instead
     // of sticking to them. Arabic stopwords are dropped unless drop_stopwords is false.
@@ -567,43 +759,337 @@ private:
     std::vector<Chunk> m_chunks;
     std::unordered_map<std::string, std::vector<size_t>> m_postings;
     std::unordered_map<std::string, std::vector<size_t>> m_doc_chunks;
-    std::map<std::string, std::string> m_doc_texts;
 };
 
 // ============================================================================
-// Persistence (~/.sweeks/index.json)
+// Persistence (~/.sweeks/docs.jsonl)
 // ============================================================================
+//
+// Documents live in an append-only log. Adding, replacing or deleting one document
+// appends one line, so a change costs the size of that document, not of the whole
+// corpus. The full text of a document is NOT kept in memory: only its position in
+// the log is. When more than half of the log is dead (replaced or deleted
+// documents) and it is bigger than 8 MB, it is rewritten with the live lines.
+//
+// Line format:   <op> TAB <id as JSON string> [TAB <text as JSON string>] LF
+//   op = A (add / replace), D (delete), C (clear everything)
+//
+// A line cut short by a crash is dropped (and truncated) on the next start.
 
-static fs::path index_path() { return sweeks_home() / "index.json"; }
+static fs::path index_path() { return sweeks_home() / "docs.jsonl"; }
+static fs::path legacy_index_path() { return sweeks_home() / "index.json"; }
 
-static bool save_index(const Bm25Index& index) {
-    json j;
-    j["version"] = 1;
-    j["documents"] = json::array();
-    for (const auto& [id, text] : index.snapshot())
-        j["documents"].push_back({{"id", id}, {"text", text}});
-    return write_private_file(index_path(), j.dump() + "\n");
-}
+class DocStore {
+public:
+    ~DocStore() { if (m_fd >= 0) ::close(m_fd); }
 
-static void load_index(Bm25Index& index) {
-    std::ifstream in(index_path());
-    if (!in) return;
-    try {
-        json j = json::parse(in);
-        if (!j.contains("documents") || !j["documents"].is_array()) return;
+    // Replays the log and calls add(id, text) once for every live document.
+    template <class F>
+    size_t load(F add) {
+        std::lock_guard<std::mutex> lock(m_mu);
+        scanLocked();
         size_t n = 0;
-        for (const auto& d : j["documents"]) {
-            if (!d.contains("id") || !d["id"].is_string()) continue;
-            if (!d.contains("text") || !d["text"].is_string()) continue;
-            index.addDocument(d["id"].get<std::string>(), d["text"].get<std::string>());
-            ++n;
+        if (!m_loc.empty()) {
+            std::vector<std::pair<std::string, Loc>> live(m_loc.begin(), m_loc.end());
+            std::sort(live.begin(), live.end(),
+                      [](const auto& a, const auto& b) { return a.second.off < b.second.off; });
+            for (const auto& kv : live) {
+                std::string text;
+                if (readTextLocked(kv.second, text)) { add(kv.first, std::move(text)); ++n; }
+            }
         }
-        std::cerr << "[Sweeks] Loaded " << n << " document(s) from " << index_path().string() << "\n";
-    } catch (const std::exception& e) {
-        std::cerr << "[Sweeks] Could not load index: " << e.what() << "\n";
+        return n;
     }
+
+    // Appends an add/replace record. With sync=false the caller must call sync() later.
+    bool put(const std::string& id, const std::string& text, bool sync = true) {
+        std::lock_guard<std::mutex> lock(m_mu);
+        std::string line = "A\t" + dumpStr(id) + "\t" + dumpStr(text) + "\n";
+        uint64_t off = 0;
+        if (!appendLocked(line, off, sync)) return false;
+        auto old = m_loc.find(id);
+        if (old != m_loc.end()) m_dead += old->second.len;
+        m_loc[id] = {off, line.size()};
+        compactIfNeededLocked();
+        return true;
+    }
+
+    bool remove(const std::string& id) {
+        std::lock_guard<std::mutex> lock(m_mu);
+        const std::string line = "D\t" + dumpStr(id) + "\n";
+        uint64_t off = 0;
+        if (!appendLocked(line, off, true)) return false;
+        auto old = m_loc.find(id);
+        if (old != m_loc.end()) { m_dead += old->second.len; m_loc.erase(old); }
+        m_dead += line.size();
+        compactIfNeededLocked();
+        return true;
+    }
+
+    bool clear() {
+        std::lock_guard<std::mutex> lock(m_mu);
+        const std::string line = "C\t\"\"\n";
+        uint64_t off = 0;
+        if (!appendLocked(line, off, true)) return false;
+        m_loc.clear();
+        m_dead = m_size;  // everything before the clear line is dead
+        compactIfNeededLocked();
+        return true;
+    }
+
+    bool sync() {
+        std::lock_guard<std::mutex> lock(m_mu);
+        return m_fd < 0 || ::fsync(m_fd) == 0;
+    }
+
+    // Original text of a live document, read back from the log.
+    bool get(const std::string& id, std::string& text) const {
+        std::lock_guard<std::mutex> lock(m_mu);
+        auto it = m_loc.find(id);
+        return it != m_loc.end() && readTextLocked(it->second, text);
+    }
+
+    // Forces a rewrite of the log with only the live documents.
+    bool compact() {
+        std::lock_guard<std::mutex> lock(m_mu);
+        return compactLocked();
+    }
+
+    uint64_t fileSize() const { std::lock_guard<std::mutex> lock(m_mu); return m_size; }
+    uint64_t deadBytes() const { std::lock_guard<std::mutex> lock(m_mu); return m_dead; }
+
+private:
+    struct Loc { uint64_t off = 0; uint64_t len = 0; };  // len includes the trailing newline
+
+    static std::string dumpStr(const std::string& s) {
+        return json(s).dump(-1, ' ', false, json::error_handler_t::replace);
+    }
+
+    // Reads the log once, keeping only the position of each live document.
+    void scanLocked() {
+        m_loc.clear();
+        m_dead = 0;
+        m_size = 0;
+        if (m_fd >= 0) { ::close(m_fd); m_fd = -1; }
+        const fs::path p = index_path();
+        std::ifstream in(p, std::ios::binary);
+        uint64_t good_end = 0, off = 0;
+        if (in) {
+            std::string line;
+            while (std::getline(in, line)) {
+                const uint64_t len = line.size() + 1;
+                const bool had_newline = !in.eof();
+                const size_t t1 = line.find('\t');
+                bool ok = had_newline && t1 == 1;
+                std::string id;
+                if (ok) {
+                    const size_t t2 = line.find('\t', t1 + 1);
+                    const std::string id_json = line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1);
+                    try { id = json::parse(id_json).get<std::string>(); } catch (...) { ok = false; }
+                    if (ok && line[0] == 'A' && t2 == std::string::npos) ok = false;
+                    if (ok && line[0] != 'A' && line[0] != 'D' && line[0] != 'C') ok = false;
+                }
+                if (!ok) {
+                    if (!had_newline) break;  // torn last line: cut it off below
+                    m_dead += len;            // damaged line in the middle: skip it
+                    off += len; good_end = off;
+                    continue;
+                }
+                if (line[0] == 'A') {
+                    auto old = m_loc.find(id);
+                    if (old != m_loc.end()) m_dead += old->second.len;
+                    m_loc[id] = {off, len};
+                } else if (line[0] == 'D') {
+                    auto old = m_loc.find(id);
+                    if (old != m_loc.end()) { m_dead += old->second.len; m_loc.erase(old); }
+                    m_dead += len;
+                } else {  // C
+                    for (const auto& kv : m_loc) m_dead += kv.second.len;
+                    m_loc.clear();
+                    m_dead += len;
+                }
+                off += len; good_end = off;
+            }
+        }
+        in.close();
+        std::error_code ec;
+        if (fs::exists(p, ec) && fs::file_size(p, ec) > good_end) ::truncate(p.c_str(), static_cast<off_t>(good_end));
+        m_size = good_end;
+    }
+
+    bool openLocked() {
+        if (m_fd >= 0) return true;
+        const fs::path p = index_path();
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        ::chmod(p.parent_path().c_str(), 0700);
+        m_fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (m_fd >= 0) ::fchmod(m_fd, 0600);
+        return m_fd >= 0;
+    }
+
+    bool appendLocked(const std::string& line, uint64_t& off, bool sync) {
+        if (!openLocked()) return false;
+        off = m_size;
+        size_t done = 0;
+        while (done < line.size()) {
+            const ssize_t n = ::write(m_fd, line.data() + done, line.size() - done);
+            if (n <= 0) {
+                // Undo a partial write so the log never has a half line in the middle.
+                ::ftruncate(m_fd, static_cast<off_t>(m_size));
+                return false;
+            }
+            done += static_cast<size_t>(n);
+        }
+        if (sync) ::fsync(m_fd);
+        m_size += line.size();
+        return true;
+    }
+
+    bool readLineLocked(const Loc& loc, std::string& line) const {
+        std::ifstream in(index_path(), std::ios::binary);
+        if (!in) return false;
+        in.seekg(static_cast<std::streamoff>(loc.off));
+        line.assign(loc.len, '\0');
+        in.read(&line[0], static_cast<std::streamsize>(loc.len));
+        if (static_cast<uint64_t>(in.gcount()) != loc.len) return false;
+        if (!line.empty() && line.back() == '\n') line.pop_back();
+        return true;
+    }
+
+    bool readTextLocked(const Loc& loc, std::string& text) const {
+        std::string line;
+        if (!readLineLocked(loc, line)) return false;
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) return false;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) return false;
+        try { text = json::parse(line.substr(t2 + 1)).get<std::string>(); }
+        catch (...) { return false; }
+        return true;
+    }
+
+    void compactIfNeededLocked() {
+        if (m_dead < 8u * 1024 * 1024 || m_dead * 2 < m_size) return;
+        compactLocked();
+    }
+
+    bool compactLocked() {
+        const fs::path p = index_path();
+        const fs::path tmp = p.string() + ".tmp";
+        std::vector<std::pair<std::string, Loc>> live(m_loc.begin(), m_loc.end());
+        std::sort(live.begin(), live.end(),
+                  [](const auto& a, const auto& b) { return a.second.off < b.second.off; });
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        std::unordered_map<std::string, Loc> new_loc;
+        uint64_t pos = 0;
+        for (const auto& kv : live) {
+            std::string line;
+            if (!readLineLocked(kv.second, line)) continue;
+            line.push_back('\n');
+            out.write(line.data(), static_cast<std::streamsize>(line.size()));
+            new_loc[kv.first] = {pos, line.size()};
+            pos += line.size();
+        }
+        out.flush();
+        if (!out) { out.close(); ::unlink(tmp.c_str()); return false; }
+        out.close();
+        {
+            const int fd = ::open(tmp.c_str(), O_RDONLY);
+            if (fd >= 0) { ::fsync(fd); ::close(fd); }
+        }
+        ::chmod(tmp.c_str(), 0600);
+        if (m_fd >= 0) { ::close(m_fd); m_fd = -1; }
+        if (::rename(tmp.c_str(), p.c_str()) != 0) { ::unlink(tmp.c_str()); return false; }
+        m_loc = std::move(new_loc);
+        m_size = pos;
+        m_dead = 0;
+        return true;
+    }
+
+    mutable std::mutex m_mu;
+    int m_fd = -1;
+    std::unordered_map<std::string, Loc> m_loc;
+    uint64_t m_size = 0;
+    uint64_t m_dead = 0;
+};
+
+static DocStore g_store;
+// Serializes "change the in-memory index + append to the log" so both stay in the same order.
+static std::mutex g_write_mu;
+
+// What Sweeks knows about each file it read from disk (key = document id = absolute path),
+// so a folder can be synced again without reading files that did not change.
+// indexed == false: the file was looked at but has nothing to index (binary, scanned pdf, ...).
+struct FileState {
+    long long mtime = 0;
+    long long size = 0;
+    bool indexed = false;
+};
+static std::mutex g_src_mu;  // never held while calling commit_*
+static std::map<std::string, FileState> g_files;
+static std::set<std::string> g_watch_roots;
+
+static bool commit_doc(Bm25Index& index, const std::string& id, const std::string& text,
+                       Bm25Index::PreparedDoc* prepared = nullptr, bool sync = true) {
+    std::lock_guard<std::mutex> lock(g_write_mu);
+    if (prepared) index.commit(std::move(*prepared));
+    else index.addDocument(id, text);
+    return g_store.put(id, text, sync);
 }
 
+static bool read_indexable(const fs::path& p, std::string& text, std::string& why);  // defined below
+
+static bool commit_delete(Bm25Index& index, const std::string& id) {
+    std::lock_guard<std::mutex> lock(g_write_mu);
+    if (!index.removeDocument(id)) return false;
+    g_store.remove(id);
+    return true;
+}
+
+static bool commit_clear(Bm25Index& index) {
+    std::lock_guard<std::mutex> lock(g_write_mu);
+    index.clear();
+    {
+        std::lock_guard<std::mutex> sl(g_src_mu);
+        g_files.clear();  // otherwise unchanged files would never be indexed again
+    }
+    return g_store.clear();
+}
+
+// Loads the log into the index. An index.json from an older version is imported
+// once into the new log and kept as index.json.migrated.
+static void load_index(Bm25Index& index) {
+    std::error_code ec;
+    if (!fs::exists(index_path(), ec) && fs::exists(legacy_index_path(), ec)) {
+        std::ifstream in(legacy_index_path());
+        try {
+            json j = json::parse(in);
+            size_t n = 0;
+            if (j.contains("documents") && j["documents"].is_array()) {
+                for (const auto& d : j["documents"]) {
+                    if (!d.contains("id") || !d["id"].is_string()) continue;
+                    if (!d.contains("text") || !d["text"].is_string()) continue;
+                    g_store.put(d["id"].get<std::string>(), d["text"].get<std::string>(), false);
+                    ++n;
+                }
+            }
+            g_store.sync();
+            const fs::path done = legacy_index_path().string() + ".migrated";
+            fs::rename(legacy_index_path(), done, ec);
+            std::cerr << "[Sweeks] Imported " << n << " document(s) from the old index.json\n";
+        } catch (const std::exception& e) {
+            std::cerr << "[Sweeks] Could not import old index.json: " << e.what() << "\n";
+        }
+    }
+    const size_t n = g_store.load([&index](const std::string& id, std::string text) {
+        index.addDocument(id, text);
+    });
+    if (n) std::cerr << "[Sweeks] Loaded " << n << " document(s) from " << index_path().string() << "\n";
+}
+
+// ============================================================================
 // ============================================================================
 // MCP request handling
 // ============================================================================
@@ -625,10 +1111,13 @@ static json tools_list() {
         }}}));
 
     tools.push_back(tool_definition("sweeks_search",
-        "Search indexed chunks with BM25. Returns top-K chunks with scores and a 'context' string ready for RAG.",
+        "Search indexed chunks with BM25 (Arabic-aware, typo-tolerant, supports \"exact phrases\" and filters). Returns top-K chunks with scores and a 'context' string ready for RAG.",
         {{"type","object"},{"properties", {
-            {"query",   {{"type","string"}}},
-            {"top_k",   {{"type","integer"},{"default",5}}}
+            {"query",   {{"type","string"},{"description","Words to search for. Put \"quoted words\" to require an exact phrase."}}},
+            {"top_k",   {{"type","integer"},{"default",5}}},
+            {"path_contains", {{"type","string"},{"description","Only search documents whose id/path contains this text"}}},
+            {"ext",     {{"type","string"},{"description","Only search documents with this extension, e.g. md or .cpp"}}},
+            {"fuzzy",   {{"type","boolean"},{"default",true},{"description","Match close spellings of words that are not in the index"}}}
         }},{"required", json::array({"query"})}}));
 
     tools.push_back(tool_definition("sweeks_delete",
@@ -695,9 +1184,12 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                 std::string id, text;
                 if (args.contains("path") && args["path"].is_string()) {
                     const std::string p = args["path"].get<std::string>();
-                    text = read_file_or_error(p);
-                    if (text.rfind("Error:", 0) == 0) { is_error = true; result_text = text; }
-                    else id = args.value("id", p);
+                    std::string why;
+                    if (!read_indexable(p, text, why)) {
+                        is_error = true;
+                        result_text = "Error: could not read any text from '" + p + "'" +
+                                      (why.empty() ? "." : " (" + why + ").");
+                    } else id = args.value("id", p);
                 } else {
                     id   = args.value("id",   std::string());
                     text = args.value("text", std::string());
@@ -707,9 +1199,9 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                         is_error = true;
                         result_text = "Error: provide 'path', or both 'id' and 'text'.";
                     } else {
-                        index.addDocument(id, text);
-                        save_index(index);
+                        const bool saved = commit_doc(index, id, text);
                         result_text = "Indexed '" + id + "' (" + std::to_string(text.size()) + " bytes).";
+                        if (!saved) result_text += " Warning: could not write to the index log, so this document will be lost on restart.";
                     }
                 }
             }
@@ -718,7 +1210,11 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                 const int k = std::max(1, std::min<int>(args.value("top_k", 5), 100));
                 if (q.empty()) { is_error = true; result_text = "Error: 'query' is required."; }
                 else {
-                    const auto results = index.search(q, k);
+                    SearchOptions opts;
+                    opts.id_contains = args.value("path_contains", std::string());
+                    opts.ext         = args.value("ext", std::string());
+                    opts.fuzzy       = args.value("fuzzy", true);
+                    const auto results = index.search(q, k, opts);
                     std::string context;
                     json arr = json::array();
                     for (size_t i = 0; i < results.size(); ++i) {
@@ -736,14 +1232,16 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
             else if (tool_name == "sweeks_delete") {
                 const std::string id = args.value("id", std::string());
                 if (id.empty()) { is_error = true; result_text = "Error: 'id' is required."; }
-                else if (index.removeDocument(id)) { save_index(index); result_text = "Deleted '" + id + "'."; }
+                else if (commit_delete(index, id)) { result_text = "Deleted '" + id + "'."; }
                 else { is_error = true; result_text = "Not found: " + id; }
             }
             else if (tool_name == "sweeks_stats") {
                 json s = {{"documents", index.docCount()},
                           {"chunks",    index.chunkCount()},
                           {"vocab_size",index.vocabSize()},
-                          {"index_file", index_path().string()}};
+                          {"index_file", index_path().string()},
+                          {"index_file_bytes", g_store.fileSize()},
+                          {"index_file_dead_bytes", g_store.deadBytes()}};
                 result_text = s.dump(2);
             }
             else if (tool_name == "sweeks_list") {
@@ -752,8 +1250,7 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
                 result_text = arr.dump(2);
             }
             else if (tool_name == "sweeks_clear") {
-                index.clear();
-                save_index(index);
+                commit_clear(index);
                 result_text = "Index cleared.";
             }
             else {
@@ -778,7 +1275,12 @@ static json process_mcp_request(const json& req, Bm25Index& index) {
 // Auth + client tracking
 // ============================================================================
 
-struct Settings { std::string token; };
+struct Settings {
+    std::string token;
+    std::string tunnel_token;   // Cloudflare named-tunnel token
+    std::string public_host;    // hostname of that named tunnel
+    std::string ngrok_domain;   // ngrok static domain
+};
 struct ClientInfo { std::string name, ip, agent; long long first = 0, last = 0, calls = 0; };
 
 static std::mutex clients_mutex;
@@ -864,55 +1366,253 @@ static std::vector<std::string> split_words(const std::string& line) {
     return out;
 }
 
-static const std::set<std::string> SKIP_DIRS = {
-    ".git", "node_modules", "build", "dist", "__pycache__", ".venv", "venv",
-    ".idea", ".vscode", "target", "bin", "obj"};
-static const std::set<std::string> SKIP_EXTS = {
-    ".o", ".so", ".a", ".dll", ".exe", ".png", ".jpg", ".jpeg", ".gif", ".webp",
-    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".pdf", ".mp3", ".mp4", ".mov",
-    ".bin", ".dylib", ".class", ".jar", ".whl", ".iso"};
+// ============================================================================
+// Reading files, syncing folders, watching folders
+// ============================================================================
 
-static bool looks_binary(const std::string& text) {
-    const size_t n = std::min<size_t>(text.size(), 8000);
-    for (size_t i = 0; i < n; ++i) if (text[i] == '\0') return true;
-    return false;
+static std::mutex print_mu;  // not out_mutex: the panel already holds that while a command runs
+
+static fs::path sources_path() { return sweeks_home() / "sources.json"; }
+
+// Rules for one indexed folder: built-in defaults, then ~/.sweeks/ignore, then <folder>/.sweeksignore.
+static sweeks_extract::IgnoreRules load_ignore_rules(const fs::path& root) {
+    sweeks_extract::IgnoreRules r;
+    r.add_defaults();
+    r.add_line(".sweeksignore");
+    r.add_file((sweeks_home() / "ignore").string());
+    r.add_file((root / ".sweeksignore").string());
+    return r;
 }
 
-static void index_path(Bm25Index& index, const fs::path& p) {
+static bool file_state_of(const fs::path& p, FileState& st) {
     std::error_code ec;
-    if (fs::is_regular_file(p, ec)) {
-        if (SKIP_EXTS.count(to_lower(p.extension().string()))) return;
-        if (fs::file_size(p, ec) > MAX_FILE_READ || ec) return;
-        std::ifstream in(p, std::ios::binary);
-        if (!in) return;
-        std::string text((std::istreambuf_iterator<char>(in)),
-                          std::istreambuf_iterator<char>());
-        if (text.empty() || looks_binary(text)) return;
-        index.addDocument(p.string(), text);
-        std::cout << "  indexed: " << p.string() << " (" << text.size() << " bytes)\n";
-    } else if (fs::is_directory(p, ec)) {
-        for (auto it = fs::recursive_directory_iterator(
-                 p, fs::directory_options::skip_permission_denied, ec);
-             it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            if (ec) { ec.clear(); continue; }
-            if (it->is_directory(ec)) {
-                if (SKIP_DIRS.count(it->path().filename().string())) it.disable_recursion_pending();
+    const auto sz = fs::file_size(p, ec);
+    if (ec) return false;
+    const auto mt = fs::last_write_time(p, ec);
+    if (ec) return false;
+    st.size = static_cast<long long>(sz);
+    st.mtime = static_cast<long long>(mt.time_since_epoch().count());
+    return true;
+}
+
+// Reads one file and turns it into indexable text (pdf, docx and html are converted).
+// Returns false for files that should be skipped; `why` may say why.
+static bool read_indexable(const fs::path& p, std::string& text, std::string& why) {
+    const std::string ext = sweeks_extract::lower_ascii(p.extension().string());
+    std::error_code ec;
+    const auto size = fs::file_size(p, ec);
+    if (ec) return false;
+    const uintmax_t limit = sweeks_extract::is_rich_ext(ext) ? 50u * 1024 * 1024 : MAX_FILE_READ;
+    if (size > limit) { why = "file too large"; return false; }
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return false;
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (!sweeks_extract::extract_text(ext, raw, text, why)) return false;
+    if (text.size() > MAX_FILE_READ * 4) text.resize(MAX_FILE_READ * 4);
+    return !text.empty();
+}
+
+static bool save_sources() {
+    json j;
+    j["watch"] = json::array();
+    json files = json::object();
+    {
+        std::lock_guard<std::mutex> lock(g_src_mu);
+        for (const auto& r : g_watch_roots) j["watch"].push_back(r);
+        for (const auto& kv : g_files)
+            files[kv.first] = json::array({kv.second.mtime, kv.second.size, kv.second.indexed ? 1 : 0});
+    }
+    j["files"] = std::move(files);
+    return write_private_file(sources_path(), j.dump());
+}
+
+static void load_sources() {
+    std::ifstream in(sources_path());
+    if (!in) return;
+    try {
+        json j = json::parse(in);
+        std::lock_guard<std::mutex> lock(g_src_mu);
+        if (j.contains("watch") && j["watch"].is_array())
+            for (const auto& r : j["watch"]) if (r.is_string()) g_watch_roots.insert(r.get<std::string>());
+        if (j.contains("files") && j["files"].is_object())
+            for (auto it = j["files"].begin(); it != j["files"].end(); ++it) {
+                if (!it.value().is_array() || it.value().size() < 3) continue;
+                FileState st;
+                st.mtime = it.value()[0].get<long long>();
+                st.size = it.value()[1].get<long long>();
+                st.indexed = it.value()[2].get<int>() != 0;
+                g_files[it.key()] = st;
+            }
+    } catch (...) {
+        std::cerr << "[Sweeks] sources.json is damaged, all files will be checked again\n";
+        std::lock_guard<std::mutex> lock(g_src_mu);
+        g_files.clear();
+    }
+}
+
+struct SyncResult { size_t added = 0, updated = 0, removed = 0, skipped = 0, unchanged = 0; };
+
+static std::string normalize_root(const fs::path& p) {
+    std::error_code ec;
+    fs::path a = fs::absolute(p, ec).lexically_normal();
+    std::string s = a.string();
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+}
+
+// Brings the index in line with a folder: new and changed files are (re)indexed by up to
+// 4 threads, files that vanished are removed, unchanged files are not even opened.
+// force = read every file again.
+static SyncResult sync_root(Bm25Index& index, const std::string& root_str, bool force) {
+    SyncResult res;
+    const fs::path root(root_str);
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return res;  // missing folder (unmounted?): never delete anything for it
+
+    const auto rules = load_ignore_rules(root);
+    struct Item { std::string id; FileState st; };
+    std::vector<Item> found;
+    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) { ec.clear(); continue; }
+        std::error_code e2;
+        const bool is_dir = it->is_directory(e2);
+        const std::string rel = fs::relative(it->path(), root, e2).generic_string();
+        if (rel.empty()) continue;
+        if (rules.ignored(rel, is_dir)) { if (is_dir) it.disable_recursion_pending(); continue; }
+        if (is_dir || !it->is_regular_file(e2)) continue;
+        FileState st;
+        if (!file_state_of(it->path(), st)) continue;
+        found.push_back({it->path().string(), st});
+    }
+
+    std::vector<Item> todo;
+    std::set<std::string> seen;
+    {
+        std::lock_guard<std::mutex> lock(g_src_mu);
+        for (auto& f : found) {
+            seen.insert(f.id);
+            auto old = g_files.find(f.id);
+            if (!force && old != g_files.end() && old->second.mtime == f.st.mtime && old->second.size == f.st.size) {
+                ++res.unchanged;
                 continue;
             }
-            if (!it->is_regular_file(ec)) continue;
-            if (SKIP_EXTS.count(to_lower(it->path().extension().string()))) continue;
-            if (fs::file_size(it->path(), ec) > MAX_FILE_READ || ec) { ec.clear(); continue; }
-            std::ifstream in(it->path(), std::ios::binary);
-            if (!in) continue;
-            std::string text((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-            if (text.empty() || looks_binary(text)) continue;
-            index.addDocument(it->path().string(), text);
-            std::cout << "  indexed: " << it->path().string()
-                      << " (" << text.size() << " bytes)\n";
+            todo.push_back(f);
         }
-    } else {
-        std::cout << "  not a file or directory: " << p.string() << "\n";
+    }
+
+    std::atomic<size_t> next{0}, added{0}, updated{0}, skipped{0};
+    auto worker = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= todo.size()) return;
+            Item& f = todo[i];
+            std::string text, why;
+            bool was_indexed = false;
+            {
+                std::lock_guard<std::mutex> lock(g_src_mu);
+                auto old = g_files.find(f.id);
+                was_indexed = old != g_files.end() && old->second.indexed;
+            }
+            if (read_indexable(f.id, text, why)) {
+                auto prepared = Bm25Index::prepare(f.id, text);
+                commit_doc(index, f.id, text, &prepared, /*sync=*/false);
+                f.st.indexed = true;
+                (was_indexed ? updated : added)++;
+                std::lock_guard<std::mutex> lock(print_mu);
+                std::cout << "  " << (was_indexed ? "updated: " : "indexed: ") << f.id
+                          << " (" << text.size() << " bytes)\n" << std::flush;
+            } else {
+                if (was_indexed) commit_delete(index, f.id);
+                f.st.indexed = false;
+                ++skipped;
+                if (!why.empty()) {
+                    std::lock_guard<std::mutex> lock(print_mu);
+                    std::cout << "  skipped: " << f.id << " (" << why << ")\n" << std::flush;
+                }
+            }
+            std::lock_guard<std::mutex> lock(g_src_mu);
+            g_files[f.id] = f.st;
+        }
+    };
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t n_threads = std::min<size_t>({4, hw, std::max<size_t>(1, todo.size() / 4)});
+    if (n_threads <= 1) worker();
+    else {
+        std::vector<std::thread> pool;
+        for (size_t t = 0; t < n_threads; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
+    }
+    res.added = added; res.updated = updated; res.skipped = skipped;
+
+    // Files that were indexed from this folder earlier and are gone (or now ignored).
+    std::vector<std::pair<std::string, bool>> gone;
+    {
+        std::lock_guard<std::mutex> lock(g_src_mu);
+        const std::string prefix = root_str + "/";
+        for (auto it = g_files.lower_bound(prefix); it != g_files.end() && it->first.compare(0, prefix.size(), prefix) == 0;) {
+            if (seen.count(it->first)) { ++it; continue; }
+            gone.push_back({it->first, it->second.indexed});
+            it = g_files.erase(it);
+        }
+    }
+    for (const auto& g : gone) {
+        if (g.second && commit_delete(index, g.first)) {
+            ++res.removed;
+            std::lock_guard<std::mutex> lock(print_mu);
+            std::cout << "  removed: " << g.first << "\n" << std::flush;
+        }
+    }
+
+    if (res.added || res.updated || res.removed || res.skipped || !gone.empty()) {
+        g_store.sync();
+        save_sources();
+    }
+    return res;
+}
+
+// Indexes a file, or syncs a folder (only what changed since last time).
+static SyncResult index_path(Bm25Index& index, const fs::path& p, bool force = false) {
+    std::error_code ec;
+    if (fs::is_regular_file(p, ec)) {
+        const std::string id = normalize_root(p);
+        std::string text, why;
+        SyncResult r;
+        if (read_indexable(id, text, why)) {
+            commit_doc(index, id, text);
+            FileState st; st.indexed = true; file_state_of(id, st);
+            { std::lock_guard<std::mutex> lock(g_src_mu); g_files[id] = st; }
+            save_sources();
+            ++r.added;
+            std::cout << "  indexed: " << id << " (" << text.size() << " bytes)\n";
+        } else {
+            std::cout << "  skipped: " << id << (why.empty() ? "" : " (" + why + ")") << "\n";
+            ++r.skipped;
+        }
+        return r;
+    }
+    if (fs::is_directory(p, ec)) return sync_root(index, normalize_root(p), force);
+    std::cout << "  not a file or directory: " << p.string() << "\n";
+    return SyncResult();
+}
+
+static std::atomic<bool> g_stop_watch{false};
+static std::atomic<int> g_watch_interval{5};
+
+// Polls the watched folders; only changed files are touched, so an idle pass is cheap.
+static void watch_loop(Bm25Index* index) {
+    while (!g_stop_watch) {
+        std::vector<std::string> roots;
+        {
+            std::lock_guard<std::mutex> lock(g_src_mu);
+            roots.assign(g_watch_roots.begin(), g_watch_roots.end());
+        }
+        for (const auto& r : roots) {
+            if (g_stop_watch) break;
+            sync_root(*index, r, false);
+        }
+        for (int s = 0; s < g_watch_interval * 10 && !g_stop_watch; ++s)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
@@ -922,12 +1622,13 @@ static void panel_help() {
         "  stats               index statistics\n"
         "  list                indexed document ids\n"
         "  search <query>      BM25 search\n"
-        "  index <path>        index a file or folder (recursive)\n"
+        "  index <path> [--full]  index a file, or sync a folder (only changes; --full rereads all)\n"
+        "  watch <folder>      keep a folder in sync automatically (also: unwatch, watching)\n"
         "  delete <id>         delete a document\n"
         "  clear               wipe the index\n"
-        "  save                force save to disk\n"
+        "  save                compact the index log (changes are already saved)\n"
         "  ai                  AIs that talked to us recently\n"
-        "  link                MCP URL\n"
+        "  link                MCP URL (and the public link when it is on)\n"
         "  token               show the access token\n"
         "  help                this text\n"
         "  quit                stop Sweeks\n";
@@ -995,20 +1696,263 @@ static void fix_terminal() {
     tcsetattr(STDIN_FILENO, TCSANOW, &t);
 }
 
+// ----------------------------------------------------------------------------
+// Startup questions
+// ----------------------------------------------------------------------------
+
+static bool ask_yes_no(const std::string& question) {
+    std::cout << question << " [y/N]: " << std::flush;
+    std::string a;
+    if (!std::getline(std::cin, a)) return false;
+    a = to_lower(trim(a));
+    return a == "y" || a == "yes" || a == "1" || a == "ا" || a == "اه" || a == "أه" || a == "آه" || a == "نعم";
+}
+
+static std::string env_string(const char* name) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::string(v) : std::string();
+}
+
+static std::string normalize_host(std::string h) {
+    h = trim(h);
+    if (h.rfind("https://", 0) == 0) h = h.substr(8);
+    else if (h.rfind("http://", 0) == 0) h = h.substr(7);
+    const size_t slash = h.find('/');
+    if (slash != std::string::npos) h = h.substr(0, slash);
+    return to_lower(h);
+}
+
+static void load_settings_file(Settings& s) {
+    const fs::path config_path = sweeks_home() / "config.json";
+    struct stat config_st{};
+    if (::lstat(config_path.c_str(), &config_st) != 0 || !S_ISREG(config_st.st_mode) ||
+        config_st.st_uid != geteuid() || (config_st.st_mode & 0077) != 0) return;
+    std::ifstream in(config_path);
+    if (!in) return;
+    try {
+        const json j = json::parse(in);
+        s.tunnel_token = j.value("tunnel_token", s.tunnel_token);
+        s.public_host = j.value("public_host", s.public_host);
+        s.ngrok_domain = j.value("ngrok_domain", s.ngrok_domain);
+    } catch (...) {}
+}
+
+static void save_settings_file(const Settings& s) {
+    const json j = {{"tunnel_token", s.tunnel_token}, {"public_host", s.public_host}, {"ngrok_domain", s.ngrok_domain}};
+    if (!write_private_file(sweeks_home() / "config.json", j.dump(2) + "\n"))
+        std::cerr << "[Sweeks] WARNING: could not save settings.\n";
+}
+
+// ----------------------------------------------------------------------------
+// Public tunnel (same method as Dibs: cloudflared quick tunnel, or a named
+// Cloudflare tunnel, or an ngrok static domain)
+// ----------------------------------------------------------------------------
+
+static std::mutex link_mutex;
+static std::string public_link_value;  // last public link printed, for the panel's "link" command
+
+static std::string current_public_link() {
+    std::lock_guard<std::mutex> l(link_mutex);
+    return public_link_value;
+}
+
+static void print_public_link(const std::string& url, bool fixed) {
+    std::lock_guard<std::mutex> lock(out_mutex);
+    { std::lock_guard<std::mutex> l(link_mutex); public_link_value = url; }
+    std::cout << "\n  ● Public link " << (fixed ? "(fixed, never changes)" : "(changes every run)") << "\n"
+              << "    " << url << "\n";
+    if (!fixed) std::cout << "    Tip: for a fixed link use --ngrok-domain <domain> (see --help)\n";
+    std::cout << "    Keep it private - anyone who has it can search your documents.\n\n" << std::flush;
+}
+
+static std::atomic<pid_t> tunnel_pid{-1};
+static std::atomic<bool> tunnel_stopping{false};
+
+static void stop_tunnel() {
+    tunnel_stopping = true;
+    const pid_t pid = tunnel_pid.load();
+    if (pid > 0) {
+        kill(-pid, SIGTERM);
+        kill(pid, SIGTERM);
+        waitpid(pid, nullptr, 0);
+        tunnel_pid = -1;
+    }
+}
+
+static void on_signal(int) {
+    tunnel_stopping = true;
+    const pid_t pid = tunnel_pid.load();
+    if (pid > 0) { kill(-pid, SIGTERM); kill(pid, SIGTERM); }
+    _exit(0);
+}
+
+struct TunnelSpec {
+    std::vector<std::string> args;
+    std::string env_token;  // exported as TUNNEL_TOKEN for the tunnel process only (named tunnel)
+    bool quick = false;
+    std::string mcp_token;
+};
+
+static pid_t spawn_tunnel(const TunnelSpec& spec, int& read_fd) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    std::vector<char*> argv;
+    for (const auto& a : spec.args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return -1; }
+    if (pid == 0) {
+        setsid();
+        const int null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd >= 0) { dup2(null_fd, STDIN_FILENO); if (null_fd != STDIN_FILENO) close(null_fd); }
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]); close(fds[1]);
+        if (!spec.env_token.empty()) setenv("TUNNEL_TOKEN", spec.env_token.c_str(), 1);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    read_fd = fds[0];
+    return pid;
+}
+
+// Reads the tunnel's output; if the tunnel process dies, starts it again (waiting 3s, then longer, up to 60s).
+static void tunnel_supervisor(TunnelSpec spec, pid_t pid, int fd) {
+    int delay = 3;
+    for (;;) {
+        const auto began = std::chrono::steady_clock::now();
+        if (pid > 0) {
+            if (FILE* f = fdopen(fd, "r")) {
+                const std::regex re(R"(https://[a-z0-9-]+\.trycloudflare\.com)");
+                char line[1024];
+                bool printed = false;
+                while (fgets(line, sizeof(line), f)) {
+                    std::cmatch m;
+                    if (spec.quick && !printed && std::regex_search(line, m, re)) {
+                        print_public_link(m.str() + "/mcp/" + spec.mcp_token, false);
+                        printed = true;
+                    }
+                    if (!spec.quick) {
+                        const std::string l(line);
+                        if (l.find("ERR_NGROK") != std::string::npos || l.find("lvl=eror") != std::string::npos || l.find(" ERR ") != std::string::npos) {
+                            std::lock_guard<std::mutex> lock(out_mutex);
+                            std::cout << "  ! tunnel: " << trim(l.substr(0, 300)) << std::endl;
+                        }
+                    }
+                }
+                fclose(f);
+            } else {
+                close(fd);
+            }
+            int status = 0; pid_t r;
+            do { r = waitpid(pid, &status, 0); } while (r < 0 && errno == EINTR);
+        }
+        if (tunnel_stopping) return;
+
+        const long long ran = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - began).count();
+        delay = (ran > 60) ? 3 : std::min(delay * 2, 60);
+        {
+            std::lock_guard<std::mutex> lock(out_mutex);
+            std::cout << "[Sweeks] Tunnel stopped. Reconnecting in " << delay << "s..." << std::endl;
+        }
+        for (int i = 0; i < delay && !tunnel_stopping; ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (tunnel_stopping) return;
+
+        int new_fd = -1;
+        pid = spawn_tunnel(spec, new_fd);
+        fd = new_fd;
+        tunnel_pid = pid;
+        if (tunnel_stopping && pid > 0) { kill(-pid, SIGTERM); kill(pid, SIGTERM); return; }
+    }
+}
+
+// True when the tunnel program exists. On Termux, offers to install it right away.
+static bool ensure_tunnel_binary(const std::string& binary) {
+    const auto have = [&binary]() { return std::system(("command -v " + binary + " >/dev/null 2>&1").c_str()) == 0; };
+    if (have()) return true;
+    const bool termux = std::getenv("TERMUX_VERSION") != nullptr || fs::exists("/data/data/com.termux");
+    if (termux && isatty(STDIN_FILENO) && std::system("command -v pkg >/dev/null 2>&1") == 0 &&
+        ask_yes_no("[Sweeks] " + binary + " is not installed. Install it now (pkg install " + binary + ")?")) {
+        if (std::system(("pkg install -y " + binary).c_str()) != 0) std::cout << "[Sweeks] Install failed.\n";
+        return have();
+    }
+    std::cout << "[Sweeks] " << binary << " is not installed. Termux: pkg install " << binary << "\n";
+    return false;
+}
+
+static bool start_tunnel(int port, const Settings& s) {
+    enum Mode { QUICK, NAMED, NGROK } mode = QUICK;
+    std::vector<std::string> args;
+    std::string binary;
+
+    if (!s.tunnel_token.empty()) {
+        mode = NAMED;
+        binary = "cloudflared";
+        args = {"cloudflared", "tunnel", "--no-autoupdate", "run"};
+    } else if (!s.ngrok_domain.empty()) {
+        mode = NGROK;
+        binary = "ngrok";
+        args = {"ngrok", "http", "--url=https://" + s.ngrok_domain, "--log=stdout", "--log-format=logfmt", std::to_string(port)};
+        if (std::system("command -v termux-chroot >/dev/null 2>&1") == 0) args.insert(args.begin(), "termux-chroot");
+    } else {
+        binary = "cloudflared";
+        args = {"cloudflared", "tunnel", "--url", "http://127.0.0.1:" + std::to_string(port)};
+    }
+
+    if (!ensure_tunnel_binary(binary)) return false;
+
+    TunnelSpec spec;
+    spec.args = args;
+    spec.quick = (mode == QUICK);
+    spec.mcp_token = s.token;
+    if (mode == NAMED) spec.env_token = s.tunnel_token;
+
+    int fd = -1;
+    const pid_t pid = spawn_tunnel(spec, fd);
+    if (pid < 0) return false;
+    tunnel_pid = pid;
+    std::atexit(stop_tunnel);
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGHUP, on_signal);
+    std::thread(tunnel_supervisor, spec, pid, fd).detach();
+
+    if (mode == NAMED) {
+        if (!s.public_host.empty()) print_public_link("https://" + s.public_host + "/mcp/" + s.token, true);
+        else std::cout << "  ! Named tunnel started, but --public-host is not set.\n";
+    } else if (mode == NGROK) {
+        print_public_link("https://" + s.ngrok_domain + "/mcp/" + s.token, true);
+    } else {
+        std::cout << "  … opening quick tunnel, the link will appear in a few seconds" << std::endl;
+    }
+    return true;
+}
+
 static void print_help() {
     std::cout <<
         "Sweeks v" << SWEEKS_VERSION << " - MCP RAG server\n\n"
         "Usage: sweeks [options]\n"
-        "  (no options)           Start on 127.0.0.1:8080\n"
-        "  --local                Only this device (default)\n"
-        "  --remote               Bind 0.0.0.0 (network access)\n"
+        "  (no options)           Ask about network and public link, then start\n"
+        "  --local                Only this device, no public link\n"
+        "  --remote               Allow devices on your network\n"
+        "  --tunnel               Also open a public HTTPS link\n"
+        "  --no-tunnel            Do not open a public link\n"
         "  --host <addr>          Bind address (default 127.0.0.1)\n"
         "  --port <n>             Port (default 8080)\n"
         "  --token <secret>       Use your own access token (min 16 chars)\n"
         "  --reset-token          Generate a new saved token\n"
+        "  --tunnel-token <tok>   Cloudflare named-tunnel token\n"
+        "  --public-host <host>   Hostname of that tunnel\n"
+        "  --ngrok-domain <host>  ngrok static domain\n"
+        "  --watch <folder>       Keep a folder indexed and in sync (repeatable, remembered)\n"
+        "  --watch-interval <s>   Seconds between checks of watched folders (default 5)\n"
         "\n"
         "MCP endpoint: http://<host>:<port>/mcp/<token>\n"
-        "Env: SWEEKS_HOST, SWEEKS_PORT, SWEEKS_TOKEN, SWEEKS_HOME\n";
+        "Env: SWEEKS_HOST, SWEEKS_PORT, SWEEKS_TOKEN, SWEEKS_HOME, SWEEKS_TUNNEL_TOKEN,\n"
+        "     SWEEKS_PUBLIC_HOST, SWEEKS_NGROK_DOMAIN\n";
 }
 
 int main(int argc, char** argv) {
@@ -1018,24 +1962,63 @@ int main(int argc, char** argv) {
     int port = 8080;
     if (port_env && *port_env) { try { port = std::stoi(port_env); } catch (...) {} }
 
-    std::string explicit_token = (std::getenv("SWEEKS_TOKEN") ? std::getenv("SWEEKS_TOKEN") : "");
+    Settings st;
+    load_settings_file(st);
+    if (!env_string("SWEEKS_TUNNEL_TOKEN").empty()) st.tunnel_token = env_string("SWEEKS_TUNNEL_TOKEN");
+    if (!env_string("SWEEKS_PUBLIC_HOST").empty()) st.public_host = normalize_host(env_string("SWEEKS_PUBLIC_HOST"));
+    if (!env_string("SWEEKS_NGROK_DOMAIN").empty()) st.ngrok_domain = normalize_host(env_string("SWEEKS_NGROK_DOMAIN"));
+    st.public_host = normalize_host(st.public_host);
+    st.ngrok_domain = normalize_host(st.ngrok_domain);
+
+    std::string explicit_token = env_string("SWEEKS_TOKEN");
     bool rotate_token = false;
+    bool save_cfg = false;
+
+    int want_network = (host_env && *host_env) ? (is_loopback(host) ? 0 : 1) : -1;
+    int want_tunnel = -1;
+    std::vector<std::string> cli_watch;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { print_help(); return 0; }
-        else if (a == "--local") { host = "127.0.0.1"; }
-        else if (a == "--remote") { if (is_loopback(host)) host = "0.0.0.0"; }
-        else if (a == "--host" && i + 1 < argc) { host = argv[++i]; }
+        else if (a == "--local") { host = "127.0.0.1"; want_network = 0; want_tunnel = 0; }
+        else if (a == "--remote") { want_network = 1; }
+        else if (a == "--tunnel") { want_tunnel = 1; if (want_network < 0) want_network = 0; }
+        else if (a == "--no-tunnel") { want_tunnel = 0; }
+        else if (a == "--host" && i + 1 < argc) { host = argv[++i]; want_network = is_loopback(host) ? 0 : 1; }
         else if (a == "--port" && i + 1 < argc) {
             try { port = std::stoi(argv[++i]); } catch (...) { std::cerr << "Invalid port\n"; return 1; }
         }
         else if (a == "--token" && i + 1 < argc) explicit_token = argv[++i];
         else if (a == "--reset-token") rotate_token = true;
+        else if (a == "--watch" && i + 1 < argc) cli_watch.push_back(argv[++i]);
+        else if (a == "--watch-interval" && i + 1 < argc) {
+            try { g_watch_interval = std::max(1, std::stoi(argv[++i])); }
+            catch (...) { std::cerr << "Invalid interval\n"; return 1; }
+        }
+        else if (a == "--tunnel-token" && i + 1 < argc) { st.tunnel_token = trim(argv[++i]); save_cfg = true; }
+        else if (a == "--public-host" && i + 1 < argc) { st.public_host = normalize_host(argv[++i]); save_cfg = true; }
+        else if (a == "--ngrok-domain" && i + 1 < argc) { st.ngrok_domain = normalize_host(argv[++i]); save_cfg = true; }
         else { std::cerr << "Unknown option: " << a << "\n"; print_help(); return 1; }
     }
 
-    Settings st;
+    if (save_cfg) save_settings_file(st);
+
+    fix_terminal();
+
+    // Same two questions as Dibs, asked only when a terminal is attached and no flag already answered them.
+    if (isatty(STDIN_FILENO) && (want_network < 0 || want_tunnel < 0)) {
+        std::cout << "\n=== Sweeks setup ===\n";
+        if (want_network < 0)
+            want_network = ask_yes_no("Allow other devices on your network (same Wi-Fi) to use Sweeks?") ? 1 : 0;
+        if (want_tunnel < 0)
+            want_tunnel = ask_yes_no("Open Sweeks to the internet with a public HTTPS link?") ? 1 : 0;
+        std::cout << std::endl;
+    }
+    if (want_network < 0) want_network = 0;
+    if (want_tunnel < 0) want_tunnel = 0;
+    if (want_network == 1 && is_loopback(host)) host = "0.0.0.0";
+
     if (!explicit_token.empty()) {
         if (explicit_token.size() < 16) {
             std::cerr << "[Sweeks] --token must be at least 16 chars.\n";
@@ -1046,10 +2029,17 @@ int main(int argc, char** argv) {
         st.token = load_or_create_token(rotate_token);
     }
 
-    fix_terminal();
-
     Bm25Index index;
     load_index(index);
+    load_sources();
+    for (const auto& w : cli_watch) {
+        std::error_code wec;
+        if (!fs::is_directory(w, wec)) { std::cerr << "[Sweeks] --watch: not a folder: " << w << "\n"; continue; }
+        std::lock_guard<std::mutex> lock(g_src_mu);
+        g_watch_roots.insert(normalize_root(w));
+    }
+    save_sources();
+    std::thread watcher(watch_loop, &index);
 
     httplib::Server svr;
     svr.set_payload_max_length(16 * 1024 * 1024);
@@ -1101,6 +2091,7 @@ int main(int argc, char** argv) {
     std::cout << "\n  " << UI_LINE << "\n  Sweeks v" << SWEEKS_VERSION << "\n  " << UI_LINE << "\n";
     ui_row("Status", "● running");
     ui_row("Network", is_loopback(host) ? "OFF  (this device only)" : "ON   (devices on your network)");
+    ui_row("Internet", want_tunnel == 1 ? "ON   (opening tunnel...)" : "OFF");
     ui_row("MCP URL", "http://" + shown_host + ":" + std::to_string(port) + "/mcp/" + st.token);
     ui_row("Token", st.token);
     ui_row("Index", index_path().string());
@@ -1116,8 +2107,11 @@ int main(int argc, char** argv) {
         }
     });
 
+    if (want_tunnel == 1 && !start_tunnel(port, st))
+        std::cout << "  ! Public link not available. Sweeks keeps running on this device.\n" << std::flush;
+
     const bool interactive = isatty(STDIN_FILENO) != 0;
-    if (!interactive) { server_thread.join(); return 0; }
+    if (!interactive) { server_thread.join(); g_stop_watch = true; watcher.join(); return 0; }
 
     std::cout << "  Control panel ready. Type 'help' for commands.\n" << std::flush;
     std::string line;
@@ -1132,7 +2126,11 @@ int main(int argc, char** argv) {
 
         std::lock_guard<std::mutex> lock(out_mutex);
         if (cmd == "help" || cmd == "?") panel_help();
-        else if (cmd == "status") panel_status(index, shown_host, port);
+        else if (cmd == "status") {
+            panel_status(index, shown_host, port);
+            const std::string pub = current_public_link();
+            ui_row("Internet", pub.empty() ? (want_tunnel == 1 ? "starting..." : "OFF") : "ON");
+        }
         else if (cmd == "stats") {
             ui_row("Docs",   std::to_string(index.docCount()));
             ui_row("Chunks", std::to_string(index.chunkCount()));
@@ -1150,32 +2148,63 @@ int main(int argc, char** argv) {
             else panel_search(index, q);
         }
         else if (cmd == "index") {
-            if (w.size() < 2) std::cout << "  usage: index <path>\n";
+            if (w.size() < 2) std::cout << "  usage: index <path> [--full]\n";
             else {
+                const bool full = w.size() > 2 && w[2] == "--full";
                 std::cout << "  indexing...\n" << std::flush;
-                index_path(index, w[1]);
-                save_index(index);
-                std::cout << "  saved (" << index.docCount() << " docs, "
-                          << index.chunkCount() << " chunks)\n";
+                const SyncResult r = index_path(index, w[1], full);
+                std::cout << "  done: " << r.added << " new, " << r.updated << " updated, "
+                          << r.removed << " removed, " << r.unchanged << " unchanged ("
+                          << index.docCount() << " docs, " << index.chunkCount() << " chunks)\n";
             }
+        }
+        else if (cmd == "watch") {
+            std::error_code wec;
+            if (w.size() < 2) std::cout << "  usage: watch <folder>\n";
+            else if (!fs::is_directory(w[1], wec)) std::cout << "  not a folder: " << w[1] << "\n";
+            else {
+                const std::string root = normalize_root(w[1]);
+                { std::lock_guard<std::mutex> sl(g_src_mu); g_watch_roots.insert(root); }
+                save_sources();
+                std::cout << "  watching " << root << " (checked every " << g_watch_interval.load()
+                          << " s; the first pass starts now)\n";
+            }
+        }
+        else if (cmd == "unwatch") {
+            if (w.size() < 2) std::cout << "  usage: unwatch <folder>\n";
+            else {
+                size_t n;
+                { std::lock_guard<std::mutex> sl(g_src_mu); n = g_watch_roots.erase(normalize_root(w[1])); }
+                save_sources();
+                std::cout << (n ? "  no longer watching (indexed documents stay)\n" : "  that folder was not watched\n");
+            }
+        }
+        else if (cmd == "watching") {
+            std::lock_guard<std::mutex> sl(g_src_mu);
+            if (g_watch_roots.empty()) std::cout << "  (no watched folders)\n";
+            for (const auto& r : g_watch_roots) std::cout << "  " << r << "\n";
         }
         else if (cmd == "delete") {
             if (w.size() < 2) std::cout << "  usage: delete <id>\n";
-            else if (index.removeDocument(w[1])) { save_index(index); std::cout << "  deleted\n"; }
+            else if (commit_delete(index, w[1])) { std::cout << "  deleted\n"; }
             else std::cout << "  not found\n";
         }
         else if (cmd == "clear") {
-            index.clear();
-            save_index(index);
+            commit_clear(index);
             std::cout << "  cleared\n";
         }
         else if (cmd == "save") {
-            if (save_index(index)) std::cout << "  saved to " << index_path().string() << "\n";
-            else std::cout << "  save failed\n";
+            // Every change is already on disk; "save" now tidies the log.
+            if (g_store.compact()) std::cout << "  log compacted: " << index_path().string()
+                                             << " (" << g_store.fileSize() << " bytes)\n";
+            else std::cout << "  compact failed\n";
         }
         else if (cmd == "ai") panel_ai();
         else if (cmd == "link") {
             std::cout << "  http://" << shown_host << ":" << port << "/mcp/" << st.token << "\n";
+            const std::string pub = current_public_link();
+            if (!pub.empty()) std::cout << "  " << pub << "  (public)\n";
+            else if (want_tunnel == 1) std::cout << "  public link is still starting\n";
         }
         else if (cmd == "token") std::cout << "  " << st.token << "\n";
         else std::cout << "  Unknown command '" << cmd << "'. Type 'help'.\n";
@@ -1184,5 +2213,7 @@ int main(int argc, char** argv) {
 
     svr.stop();
     server_thread.join();
+    g_stop_watch = true;
+    watcher.join();
     return 0;
 }
