@@ -549,7 +549,8 @@ public:
 
     void add_defaults() {
         for (const char* d : {".git/", "node_modules/", "build/", "dist/", "__pycache__/", ".venv/", "venv/",
-                              ".idea/", ".vscode/", "target/", "bin/", "obj/"}) add_line(d);
+                              ".idea/", ".vscode/", "target/", "bin/", "obj/",
+                              ".obsidian/", ".trash/"}) add_line(d);
         for (const char* e : {"*.o", "*.so", "*.a", "*.dll", "*.exe", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp",
                               "*.zip", "*.tar", "*.gz", "*.bz2", "*.xz", "*.7z", "*.mp3", "*.mp4", "*.mov",
                               "*.bin", "*.dylib", "*.class", "*.jar", "*.whl", "*.iso"}) add_line(e);

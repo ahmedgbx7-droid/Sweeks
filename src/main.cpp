@@ -38,7 +38,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* SWEEKS_VERSION = "0.3.0";
+static constexpr const char* SWEEKS_VERSION = "0.4.0";
 static constexpr size_t      CHUNK_SIZE     = 800;   // bytes
 static constexpr size_t      CHUNK_OVERLAP  = 100;   // bytes
 static constexpr size_t      MAX_FILE_READ  = 10 * 1024 * 1024; // 10 MB
@@ -1073,7 +1073,7 @@ struct FileState {
 };
 static std::mutex g_src_mu;  // never held while calling commit_*
 static std::map<std::string, FileState> g_files;
-static std::set<std::string> g_watch_roots;
+static std::map<std::string, std::string> g_watch_roots;  // folder -> collection it is filed under
 
 static bool commit_doc(Bm25Index& index, const std::string& id, const std::string& text,
                        Bm25Index::PreparedDoc* prepared = nullptr, bool sync = true,
@@ -1666,6 +1666,20 @@ static bool read_indexable(const fs::path& p, std::string& text, std::string& wh
     std::ifstream in(p, std::ios::binary);
     if (!in) return false;
     const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (ext == ".canvas") {  // Obsidian canvas: JSON with text cards and links to notes
+        try {
+            const json c = json::parse(raw);
+            std::string out;
+            if (c.contains("nodes") && c["nodes"].is_array())
+                for (const auto& n : c["nodes"]) {
+                    if (n.contains("text") && n["text"].is_string()) out += n["text"].get<std::string>() + "\n\n";
+                    else if (n.contains("file") && n["file"].is_string()) out += "[[" + n["file"].get<std::string>() + "]]\n\n";
+                    else if (n.contains("url") && n["url"].is_string()) out += n["url"].get<std::string>() + "\n\n";
+                }
+            text = utf8_clean(out);
+        } catch (...) { why = "canvas could not be read"; return false; }
+        return !text.empty();
+    }
     if (!sweeks_extract::extract_text(ext, raw, text, why)) return false;
     if (text.size() > MAX_FILE_READ * 4) text.resize(MAX_FILE_READ * 4);
     return !text.empty();
@@ -1673,11 +1687,11 @@ static bool read_indexable(const fs::path& p, std::string& text, std::string& wh
 
 static bool save_sources() {
     json j;
-    j["watch"] = json::array();
+    j["watch"] = json::object();
     json files = json::object();
     {
         std::lock_guard<std::mutex> lock(g_src_mu);
-        for (const auto& r : g_watch_roots) j["watch"].push_back(r);
+        for (const auto& r : g_watch_roots) j["watch"][r.first] = r.second;
         for (const auto& kv : g_files)
             files[kv.first] = json::array({kv.second.mtime, kv.second.size, kv.second.indexed ? 1 : 0});
     }
@@ -1691,8 +1705,12 @@ static void load_sources() {
     try {
         json j = json::parse(in);
         std::lock_guard<std::mutex> lock(g_src_mu);
-        if (j.contains("watch") && j["watch"].is_array())
-            for (const auto& r : j["watch"]) if (r.is_string()) g_watch_roots.insert(r.get<std::string>());
+        if (j.contains("watch") && j["watch"].is_object()) {
+            for (auto it = j["watch"].begin(); it != j["watch"].end(); ++it)
+                g_watch_roots[it.key()] = it.value().is_string() ? it.value().get<std::string>() : std::string();
+        } else if (j.contains("watch") && j["watch"].is_array()) {  // written by 0.2/0.3: no collections
+            for (const auto& r : j["watch"]) if (r.is_string()) g_watch_roots[r.get<std::string>()] = std::string();
+        }
         if (j.contains("files") && j["files"].is_object())
             for (auto it = j["files"].begin(); it != j["files"].end(); ++it) {
                 if (!it.value().is_array() || it.value().size() < 3) continue;
@@ -1711,6 +1729,16 @@ static void load_sources() {
 
 struct SyncResult { size_t added = 0, updated = 0, removed = 0, skipped = 0, unchanged = 0; };
 
+static std::string default_collection_for(const std::string& root) {
+    std::string name = fs::path(root).filename().string();
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
+    size_t st = 0;
+    while (st < name.size() && (name[st] == ' ' || name[st] == '\t')) ++st;
+    name = name.substr(st);
+    if (name.size() > 100) name.resize(100);
+    return name;
+}
+
 static std::string normalize_root(const fs::path& p) {
     std::error_code ec;
     fs::path a = fs::absolute(p, ec).lexically_normal();
@@ -1722,7 +1750,8 @@ static std::string normalize_root(const fs::path& p) {
 // Brings the index in line with a folder: new and changed files are (re)indexed by up to
 // 4 threads, files that vanished are removed, unchanged files are not even opened.
 // force = read every file again.
-static SyncResult sync_root(Bm25Index& index, const std::string& root_str, bool force) {
+static SyncResult sync_root(Bm25Index& index, const std::string& root_str, bool force,
+                            const std::string& collection = std::string()) {
     SyncResult res;
     const fs::path root(root_str);
     std::error_code ec;
@@ -1774,8 +1803,8 @@ static SyncResult sync_root(Bm25Index& index, const std::string& root_str, bool 
                 was_indexed = old != g_files.end() && old->second.indexed;
             }
             if (read_indexable(f.id, text, why)) {
-                auto prepared = Bm25Index::prepare(f.id, text);
-                commit_doc(index, f.id, text, &prepared, /*sync=*/false);
+                auto prepared = Bm25Index::prepare(f.id, text, collection);
+                commit_doc(index, f.id, text, &prepared, /*sync=*/false, collection);
                 f.st.indexed = true;
                 (was_indexed ? updated : added)++;
                 std::lock_guard<std::mutex> lock(print_mu);
@@ -1861,14 +1890,14 @@ static std::atomic<int> g_watch_interval{5};
 // Polls the watched folders; only changed files are touched, so an idle pass is cheap.
 static void watch_loop(Bm25Index* index) {
     while (!g_stop_watch) {
-        std::vector<std::string> roots;
+        std::vector<std::pair<std::string, std::string>> roots;
         {
             std::lock_guard<std::mutex> lock(g_src_mu);
-            roots.assign(g_watch_roots.begin(), g_watch_roots.end());
+            roots.assign(g_watch_roots.begin(), g_watch_roots.end());  // (folder, collection)
         }
         for (const auto& r : roots) {
             if (g_stop_watch) break;
-            sync_root(*index, r, false);
+            sync_root(*index, r.first, false, r.second);
         }
         for (int s = 0; s < g_watch_interval * 10 && !g_stop_watch; ++s)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1882,7 +1911,7 @@ static void panel_help() {
         "  list                indexed document ids\n"
         "  search <query>      BM25 search\n"
         "  index <path> [--full]  index a file, or sync a folder (only changes; --full rereads all)\n"
-        "  watch <folder>      keep a folder in sync automatically (also: unwatch, watching)\n"
+        "  watch <folder> [collection]  keep a folder in sync (collection defaults to the folder name; also: unwatch, watching)\n"
         "  delete <id>         delete a document\n"
         "  clear               wipe the index\n"
         "  save                compact the index log (changes are already saved)\n"
@@ -2206,7 +2235,8 @@ static void print_help() {
         "  --tunnel-token <tok>   Cloudflare named-tunnel token\n"
         "  --public-host <host>   Hostname of that tunnel\n"
         "  --ngrok-domain <host>  ngrok static domain\n"
-        "  --watch <folder>       Keep a folder indexed and in sync (repeatable, remembered)\n"
+        "  --watch <folder>[=name]  Keep a folder indexed and in sync, filed under collection <name>\n"
+        "                         (default: the folder's name). Repeatable, remembered.\n"
         "  --watch-interval <s>   Seconds between checks of watched folders (default 5)\n"
         "\n"
         "MCP endpoint: http://<host>:<port>/mcp/<token>\n"
@@ -2293,9 +2323,17 @@ int main(int argc, char** argv) {
     load_sources();
     for (const auto& w : cli_watch) {
         std::error_code wec;
-        if (!fs::is_directory(w, wec)) { std::cerr << "[Sweeks] --watch: not a folder: " << w << "\n"; continue; }
+        std::string folder = w, coll;
+        const size_t eq = w.rfind('=');
+        if (eq != std::string::npos && w.find('/', eq) == std::string::npos && !fs::is_directory(w, wec)) {
+            folder = w.substr(0, eq);
+            coll = w.substr(eq + 1);
+        }
+        if (!fs::is_directory(folder, wec)) { std::cerr << "[Sweeks] --watch: not a folder: " << folder << "\n"; continue; }
+        const std::string root = normalize_root(folder);
+        if (coll.empty()) coll = default_collection_for(root);
         std::lock_guard<std::mutex> lock(g_src_mu);
-        g_watch_roots.insert(normalize_root(w));
+        g_watch_roots[root] = coll;
     }
     save_sources();
     std::thread watcher(watch_loop, &index);
@@ -2423,10 +2461,11 @@ int main(int argc, char** argv) {
             else if (!fs::is_directory(w[1], wec)) std::cout << "  not a folder: " << w[1] << "\n";
             else {
                 const std::string root = normalize_root(w[1]);
-                { std::lock_guard<std::mutex> sl(g_src_mu); g_watch_roots.insert(root); }
+                const std::string coll = w.size() > 2 ? w[2] : default_collection_for(root);
+                { std::lock_guard<std::mutex> sl(g_src_mu); g_watch_roots[root] = coll; }
                 save_sources();
-                std::cout << "  watching " << root << " (checked every " << g_watch_interval.load()
-                          << " s; the first pass starts now)\n";
+                std::cout << "  watching " << root << " as collection '" << coll << "' (checked every "
+                          << g_watch_interval.load() << " s; the first pass starts now)\n";
             }
         }
         else if (cmd == "unwatch") {
@@ -2441,7 +2480,7 @@ int main(int argc, char** argv) {
         else if (cmd == "watching") {
             std::lock_guard<std::mutex> sl(g_src_mu);
             if (g_watch_roots.empty()) std::cout << "  (no watched folders)\n";
-            for (const auto& r : g_watch_roots) std::cout << "  " << r << "\n";
+            for (const auto& r : g_watch_roots) std::cout << "  " << r.first << "  [" << r.second << "]\n";
         }
         else if (cmd == "delete") {
             if (w.size() < 2) std::cout << "  usage: delete <id>\n";

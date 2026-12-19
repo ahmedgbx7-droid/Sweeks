@@ -2,7 +2,7 @@
 
 # Sweeks 🧭
 
-**v0.3.0** — Lightweight MCP RAG server written in C++
+**v0.4.0** — Lightweight MCP RAG server written in C++
 
 > One binary. One index file. Zero runtime dependencies.
 
@@ -40,7 +40,7 @@ custom agents) can talk to it without extra glue.
 
 | Field | Value |
 |---|---|
-| **Version** | `0.3.0` |
+| **Version** | `0.4.0` |
 | **Stability** | pre-release — public API may change before `1.0` |
 | **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
 | **Platforms** | Linux · macOS · Termux (Android) |
@@ -71,7 +71,9 @@ stable and will not be removed. New tool arguments are always optional.
   since last time, and removes documents whose file is gone. `watch <folder>`
   (or `--watch <folder>`) keeps a folder in sync automatically (checked every
   5 s, change with `--watch-interval`); watched folders are remembered across
-  restarts and catch up on changes made while Sweeks was off.
+  restarts and catch up on changes made while Sweeks was off. Each watched
+  folder is filed under a collection named after the folder (`--watch
+  "/path/notes=work"` or `watch <folder> work` picks another name).
 - **`.sweeksignore`** — put one in an indexed folder (or `~/.sweeks/ignore` for
   every folder). gitignore-style: `secret/`, `*.log`, `/build`, `!keep.log`.
   Defaults skip `.git`, `node_modules`, `build`, images, archives, binaries.
@@ -143,3 +145,37 @@ without `collection` look in all of them.
 **Prompts.** `answer_from_index` (arguments `question`, optional `collection`)
 is a ready-made prompt that tells the model to search, read the surrounding
 chunks with `sweeks_get`, and answer with citations.
+
+## Integrations
+
+### Obsidian
+
+Point Sweeks at a vault and it stays in sync with your notes:
+
+```sh
+./run.sh --port 8090 --watch "/storage/emulated/0/obsidian "
+```
+
+The vault becomes the collection `obsidian` (the folder name, trimmed), so
+`sweeks_search` with `"collection": "obsidian"` searches only your notes.
+`.obsidian/` and `.trash/` are skipped, `.canvas` files are indexed (card text
+and linked notes), and notes are chunked at headings. Sweeks only reads the
+vault; it never writes to it. In Termux, run `termux-setup-storage` once and the
+vault is also at `~/storage/shared/<vault folder>`.
+
+### Dibs
+
+`integrations/dibs/sweeks.cpp` is a [Dibs](https://github.com/ahmedgbx7-droid/dibs)
+extension that adds one tool, `sweeks`, so an AI connected to Dibs can use the
+index without a second connector:
+
+```sh
+cp integrations/dibs/sweeks.cpp ~/dibs/extensions/   # Dibs compiles and loads it live
+```
+
+It takes `{"action": "search|get|index|index_batch|list|stats|delete|clear", ...}`
+and passes the other arguments to the matching Sweeks tool. Dibs uses port 8080
+itself, so start Sweeks on another port: the extension expects `8090` (change it
+with `SWEEKS_PORT`, and `SWEEKS_HOST` if Sweeks runs elsewhere). The token is read
+from `~/.sweeks/token` (or `SWEEKS_TOKEN`) and handed to `curl` on stdin, so it
+never appears in the process list.
