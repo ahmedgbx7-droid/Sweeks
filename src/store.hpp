@@ -16,13 +16,33 @@
 //   An A line may carry a 4th field: the collection name as a JSON string.
 //
 // A line cut short by a crash is dropped (and truncated) on the next start.
+//
+// Every change is written to the file at once, so it survives the program being
+// killed. Only the fsync (forcing the data out of the OS cache, which matters for a
+// power loss or system crash) is batched: a background thread does it about a second
+// after the last change. It also runs on exit, on SIGINT/SIGTERM and on "save".
 
 static fs::path index_path() { return sweeks_home() / "docs.jsonl"; }
 static fs::path legacy_index_path() { return sweeks_home() / "index.json"; }
 
+// Mirror of the log's file descriptor, so a signal handler can fsync it (fsync is async-signal-safe).
+static std::atomic<int> g_store_fd{-1};
+static void store_fsync_from_signal() {
+    const int fd = g_store_fd.load();
+    if (fd >= 0) ::fsync(fd);
+}
+
 class DocStore {
 public:
-    ~DocStore() { if (m_fd >= 0) ::close(m_fd); }
+    ~DocStore() {
+        {
+            std::lock_guard<std::mutex> lock(m_mu);
+            m_stop = true;
+        }
+        m_cv.notify_all();
+        if (m_flusher.joinable()) m_flusher.join();
+        if (m_fd >= 0) { ::fsync(m_fd); ::close(m_fd); g_store_fd = -1; m_fd = -1; }
+    }
 
     // Replays the log and calls add(id, text, collection) once for every live document.
     template <class F>
@@ -81,8 +101,10 @@ public:
         return true;
     }
 
+    // Forces everything written so far onto disk right now.
     bool sync() {
         std::lock_guard<std::mutex> lock(m_mu);
+        m_dirty = false;
         return m_fd < 0 || ::fsync(m_fd) == 0;
     }
 
@@ -114,7 +136,7 @@ private:
         m_loc.clear();
         m_dead = 0;
         m_size = 0;
-        if (m_fd >= 0) { ::close(m_fd); m_fd = -1; }
+        if (m_fd >= 0) { ::close(m_fd); g_store_fd = -1; m_fd = -1; }
         const fs::path p = index_path();
         std::ifstream in(p, std::ios::binary);
         uint64_t good_end = 0, off = 0;
@@ -169,7 +191,34 @@ private:
         ::chmod(p.parent_path().c_str(), 0700);
         m_fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (m_fd >= 0) ::fchmod(m_fd, 0600);
+        g_store_fd = m_fd;
         return m_fd >= 0;
+    }
+
+    // Marks the log as written but not yet fsynced and wakes the background flusher.
+    void markDirtyLocked() {
+        m_dirty = true;
+        if (!m_flusher.joinable()) m_flusher = std::thread([this]() { flushLoop(); });
+        m_cv.notify_one();
+    }
+
+    // Waits for a change, lets further changes pile up for FLUSH_DELAY_MS, then fsyncs once.
+    void flushLoop() {
+        std::unique_lock<std::mutex> lk(m_mu);
+        for (;;) {
+            m_cv.wait(lk, [this]() { return m_dirty || m_stop; });
+            if (m_stop) return;
+            m_cv.wait_for(lk, std::chrono::milliseconds(FLUSH_DELAY_MS), [this]() { return m_stop; });
+            if (m_stop) return;  // the destructor does the last fsync
+            if (!m_dirty) continue;
+            m_dirty = false;
+            const int fd = m_fd >= 0 ? ::dup(m_fd) : -1;
+            if (fd < 0) continue;
+            lk.unlock();  // fsync can be slow; do not block writers meanwhile
+            ::fsync(fd);
+            ::close(fd);
+            lk.lock();
+        }
     }
 
     bool appendLocked(const std::string& line, uint64_t& off, bool sync) {
@@ -185,7 +234,7 @@ private:
             }
             done += static_cast<size_t>(n);
         }
-        if (sync) ::fsync(m_fd);
+        if (sync) markDirtyLocked();  // the data is already in the file; only the fsync waits
         m_size += line.size();
         return true;
     }
@@ -251,7 +300,7 @@ private:
             if (fd >= 0) { ::fsync(fd); ::close(fd); }
         }
         ::chmod(tmp.c_str(), 0600);
-        if (m_fd >= 0) { ::close(m_fd); m_fd = -1; }
+        if (m_fd >= 0) { ::close(m_fd); g_store_fd = -1; m_fd = -1; }
         if (::rename(tmp.c_str(), p.c_str()) != 0) { ::unlink(tmp.c_str()); return false; }
         m_loc = std::move(new_loc);
         m_size = pos;
@@ -259,7 +308,13 @@ private:
         return true;
     }
 
+    static constexpr int FLUSH_DELAY_MS = 1000;  // how long changes may wait for their fsync
+
     mutable std::mutex m_mu;
+    std::condition_variable m_cv;
+    std::thread m_flusher;   // started on the first change
+    bool m_dirty = false;    // written to the file but not fsynced yet
+    bool m_stop = false;
     int m_fd = -1;
     std::unordered_map<std::string, Loc> m_loc;
     uint64_t m_size = 0;
@@ -402,9 +457,52 @@ static void load_index(Bm25Index& index) {
             std::cerr << "[Sweeks] Could not import old index.json: " << e.what() << "\n";
         }
     }
-    const size_t n = g_store.load([&index](const std::string& id, std::string text, std::string coll) {
-        index.addDocument(id, text, coll);
+    // Chunking and tokenizing is the slow part and needs no lock, so documents are
+    // prepared in small parallel batches (at most 4 threads, to keep RAM low) and
+    // then committed in the order they appear in the log.
+    struct LoadItem {
+        std::string id, text, coll;
+        Bm25Index::PreparedDoc prep;
+    };
+    std::vector<LoadItem> batch;
+    size_t batch_bytes = 0;
+    auto flush_batch = [&]() {
+        if (batch.empty()) return;
+        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t nt = std::min<size_t>({size_t(4), hw, batch.size()});
+        std::atomic<size_t> next{0};
+        std::mutex err_mu;
+        std::exception_ptr err;  // an exception must not escape a thread: it is rethrown after the join
+        auto work = [&]() {
+            try {
+                for (;;) {
+                    const size_t i = next.fetch_add(1);
+                    if (i >= batch.size()) break;
+                    LoadItem& b = batch[i];
+                    b.prep = Bm25Index::prepare(b.id, b.text, b.coll);
+                    std::string().swap(b.text);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
+                next = batch.size();  // stop the other threads
+            }
+        };
+        std::vector<std::thread> pool;
+        for (size_t t = 1; t < nt; ++t) pool.emplace_back(work);
+        work();
+        for (auto& t : pool) t.join();
+        if (err) std::rethrow_exception(err);
+        for (auto& b : batch) index.commit(std::move(b.prep));
+        batch.clear();
+        batch_bytes = 0;
+    };
+    const size_t n = g_store.load([&](const std::string& id, std::string text, std::string coll) {
+        batch_bytes += text.size();
+        batch.push_back(LoadItem{id, std::move(text), std::move(coll), {}});
+        if (batch.size() >= 64 || batch_bytes >= (size_t(2) << 20)) flush_batch();
     });
+    flush_batch();
     if (n) std::cerr << "[Sweeks] Loaded " << n << " document(s) from " << index_path().string() << "\n";
 }
 

@@ -130,6 +130,22 @@ printf 'A\t"torn"\t"half wri' >> "$WORK/home/docs.jsonl"
 start_server
 equal "a torn last log line is dropped" "$(doc_count)" "$before"
 
+echo "== crash safety"
+call sweeks_index '{"id":"crash/one.md","text":"zebrafinch migration notes"}' >/dev/null
+call sweeks_index '{"id":"crash/two.md","text":"quokka habitat survey"}' >/dev/null
+before=$(doc_count)
+kill -9 "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; SRV=""
+start_server
+equal "documents survive a killed server (SIGKILL)" "$(doc_count)" "$before"
+expect "a document added just before the kill is searchable" "$(ids '{"query":"zebrafinch"}')" "crash/one.md"
+expect "the last document added is searchable too" "$(ids '{"query":"quokka"}')" "crash/two.md"
+call sweeks_index '{"id":"crash/three.md","text":"axolotl tank maintenance"}' >/dev/null
+before=$(doc_count)
+kill -TERM "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; SRV=""
+start_server
+equal "documents survive SIGTERM" "$(doc_count)" "$before"
+expect "a document added just before SIGTERM is searchable" "$(ids '{"query":"axolotl"}')" "crash/three.md"
+
 echo "== folders"
 D="$WORK/docs"
 mkdir -p "$D/sub" "$D/secret" "$D/build"
@@ -221,6 +237,30 @@ expect "read-only token cannot delete" "$(call sweeks_delete '{"id":"b1"}' "$RT"
 expect "read-only token cannot index" "$(call sweeks_index '{"id":"x","text":"y"}' "$RT" | text)" "read-only"
 expect "read-only token can read stats" "$(call sweeks_stats '{}' "$RT" | text)" '"documents"'
 expect "main token still does everything" "$(call sweeks_index '{"id":"w1","text":"write ok"}' | text)" "Indexed"
+
+echo "== snippet"
+start_server
+call sweeks_index '{"id":"snip-en","text":"The quick brown snipfoxzz jumps over the lazy dog near the river bank."}' >/dev/null
+call sweeks_index '{"id":"snip-ar","text":"قرأت الكتاب الجميل في المكتبة العامة بالأمس."}' >/dev/null
+snip() {  # search args-json -> snippet of the first result
+    call sweeks_search "$1" | python3 -c 'import sys,json
+d = json.load(sys.stdin)
+r = json.loads(d["result"]["content"][0]["text"])
+print(r["results"][0]["snippet"] if r["results"] else "")'
+}
+expect "snippet marks the matched word in bold" "$(snip '{"query":"snipfoxzz"}')" "**snipfoxzz**"
+expect "snippet works for Arabic text" "$(snip '{"query":"الجميل"}')" "**"
+expect "text field is still the full chunk" "$(call sweeks_search '{"query":"snipfoxzz"}' | python3 -c 'import sys,json
+d = json.load(sys.stdin)
+print(json.loads(d["result"]["content"][0]["text"])["results"][0]["text"])')" "near the river bank."
+
+call sweeks_index '{"id":"rank-a","text":"rankalpha rankalpha rankalpha rankalpha rankalpha filler words here"}' >/dev/null
+call sweeks_index '{"id":"rank-b","text":"rankalpha and rankbeta appear together in this short note"}' >/dev/null
+first_id() { call sweeks_search "$1" | python3 -c 'import sys,json
+d = json.load(sys.stdin)
+r = json.loads(d["result"]["content"][0]["text"])
+print(r["results"][0]["doc_id"] if r["results"] else "")'; }
+equal "a chunk with more of the query words ranks first" "$(first_id '{"query":"rankalpha rankbeta"}')" "rank-b"
 
 start_server
 for i in $(seq 1 10); do status -X POST "$(URL "badtoken$i")" -H 'Content-Type: application/json' -d '{}' >/dev/null; done

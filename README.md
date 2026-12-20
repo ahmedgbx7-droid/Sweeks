@@ -2,7 +2,7 @@
 
 # Sweeks 🧭
 
-**v0.6.0** — Lightweight MCP RAG server written in C++
+**v0.7.0** — Lightweight MCP RAG server written in C++
 
 > One binary. One index file. Zero runtime dependencies.
 
@@ -43,7 +43,7 @@ custom agents) can talk to it without extra glue.
 
 | Field | Value |
 |---|---|
-| **Version** | `0.6.0` |
+| **Version** | `0.7.0` |
 | **Stability** | pre-release — public API may change before `1.0` |
 | **Protocol** | MCP `2024-11-05` / `2025-03-26` / `2025-06-18` |
 | **Platforms** | Linux · macOS · Termux (Android) |
@@ -89,7 +89,8 @@ stable and will not be removed. New tool arguments are always optional.
   view connected AIs — all from the terminal where `sweeks` runs.
 - **RAG-ready output** — `sweeks_search` returns a `context` string
   pre-formatted for direct injection into an LLM prompt, alongside structured
-  results with per-chunk BM25 scores.
+  results with per-chunk BM25 scores and a short `snippet` with the matched
+  words in **bold**.
 
 ---
 
@@ -208,7 +209,7 @@ example `claude mcp add --transport http sweeks http://127.0.0.1:8080/mcp/<token
 |---|---|
 | `sweeks_index` | Index one document: `path` (server-side file; `.pdf`, `.docx`, `.html` are converted) or `id` + `text`. Optional `collection`. Re-indexing an id replaces it. |
 | `sweeks_index_batch` | Index up to 500 documents in one call: `documents: [{id, text}` or `{path}, collection?]`, plus an optional default `collection`. Returns counts and per-entry errors. |
-| `sweeks_search` | BM25 search. `query` (use `"double quotes"` for an exact phrase), `top_k`, `collection`, `path_contains`, `ext`, `fuzzy` (default true). Returns scored chunks and a `context` string ready for a prompt. |
+| `sweeks_search` | BM25 search. `query` (use `"double quotes"` for an exact phrase), `top_k`, `collection`, `path_contains`, `ext`, `fuzzy` (default true). Returns scored chunks, a `snippet` with the matched words in **bold**, and a `context` string ready for a prompt. |
 | `sweeks_get` | Read back what was indexed. With `chunk_id` (from a search result) it returns that chunk plus `before`/`after` neighbours (default 1 each). With `id` it returns the whole document, paged by `offset`/`limit` bytes. |
 | `sweeks_list` | Document ids, optionally only one `collection`. |
 | `sweeks_stats` | Documents, chunks, vocabulary, index file size and documents per collection. |

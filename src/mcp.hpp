@@ -13,6 +13,122 @@ static bool is_write_tool(const std::string& name) {
     return name == "sweeks_index" || name == "sweeks_index_batch" || name == "sweeks_delete" || name == "sweeks_clear";
 }
 
+// ----------------------------------------------------------------------------
+// Highlighted snippets for search results
+// ----------------------------------------------------------------------------
+
+struct SnipWord {
+    std::string term;   // normalized (and, for Arabic, lightly stemmed), like the search tokenizer
+    std::string norm;   // normalized, before stemming
+    bool arabic = false;
+    size_t b = 0, e = 0;  // byte range in the original text
+};
+
+// Splits text into words the same way the search tokenizer does, and remembers
+// where each word starts and ends, so the matched words can be marked in place.
+static std::vector<SnipWord> snippet_words(const std::string& text) {
+    std::vector<SnipWord> out;
+    std::string cur;
+    size_t start = 0, pos = 0;
+    const auto flush = [&](size_t end) {
+        if (cur.empty()) return;
+        const std::u32string cps = utf8_decode(cur);
+        SnipWord w;
+        w.arabic = std::all_of(cps.begin(), cps.end(), is_arabic_cp);
+        w.norm = cur;
+        w.term = (w.arabic && ARABIC_STEMMING) ? stem_arabic(cps) : cur;
+        w.b = start;
+        w.e = std::min(end, text.size());
+        out.push_back(std::move(w));
+        cur.clear();
+    };
+    for (char32_t c : utf8_decode(text)) {
+        const size_t len = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (c < 0x80) {
+            const bool is_tok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                                (c >= 'A' && c <= 'Z') || c == '_';
+            if (is_tok) {
+                if (cur.empty()) start = pos;
+                if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
+                cur.push_back(static_cast<char>(c));
+            } else flush(pos);
+            pos += len;
+            continue;
+        }
+        if (is_non_ascii_separator(c)) { flush(pos); pos += len; continue; }
+        const char32_t n = normalize_char(c);
+        if (n != 0) {
+            if (cur.empty()) start = pos;
+            utf8_append(cur, n);
+        }
+        pos += len;
+    }
+    flush(pos);
+    return out;
+}
+
+// The words of the query that count for highlighting (Arabic stopwords are left out, like in the search).
+static std::set<std::string> snippet_query_terms(const std::string& query) {
+    std::set<std::string> terms;
+    for (const auto& w : snippet_words(query)) {
+        if (w.arabic && ARABIC_STOPWORDS && arabic_stopwords().count(w.norm)) continue;
+        terms.insert(w.term);
+    }
+    return terms;
+}
+
+// A short piece of the chunk around the densest group of matched words, with
+// those words wrapped in ** **. Without any match it is just the start of the text.
+static std::string make_snippet(const std::string& text, const std::set<std::string>& qterms, size_t width = 240) {
+    if (text.empty()) return "";
+    const auto words = snippet_words(text);
+    std::vector<size_t> hits;
+    for (size_t i = 0; i < words.size(); ++i)
+        if (qterms.count(words[i].term)) hits.push_back(i);
+
+    size_t from = 0;
+    if (!hits.empty()) {
+        size_t best = hits[0], best_n = 0;
+        for (const size_t h : hits) {
+            std::set<std::string> seen;
+            for (const size_t j : hits) {
+                if (j < h) continue;
+                if (words[j].b >= words[h].b + width) break;
+                seen.insert(words[j].term);
+            }
+            if (seen.size() > best_n) { best_n = seen.size(); best = h; }
+        }
+        const size_t b = words[best].b;
+        from = b > 40 ? b - 40 : 0;
+    }
+    size_t to = std::min(text.size(), from + width);
+
+    // Never cut inside a word or inside a UTF-8 character.
+    for (const auto& w : words) {
+        if (w.b < from && w.e > from) from = w.b;
+        if (w.b < to && w.e > to) to = w.e;
+    }
+    while (from > 0 && (static_cast<unsigned char>(text[from]) & 0xC0) == 0x80) --from;
+    while (to < text.size() && (static_cast<unsigned char>(text[to]) & 0xC0) == 0x80) ++to;
+
+    std::string out;
+    if (from > 0) out += "\xE2\x80\xA6";  // …
+    size_t cursor = from;
+    for (const auto& w : words) {
+        if (w.e <= from || w.b >= to || w.b < cursor) continue;
+        if (!qterms.count(w.term)) continue;
+        out.append(text, cursor, w.b - cursor);
+        out += "**";
+        out.append(text, w.b, w.e - w.b);
+        out += "**";
+        cursor = w.e;
+    }
+    if (cursor < to) out.append(text, cursor, to - cursor);
+    if (to < text.size()) out += "\xE2\x80\xA6";
+    for (char& ch : out) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+    return utf8_clean(out);
+}
+
 static json tools_list(bool can_write = true) {
     json tools = json::array();
 
@@ -39,7 +155,7 @@ static json tools_list(bool can_write = true) {
         }},{"required", json::array({"documents"})}}));
 
     tools.push_back(tool_definition("sweeks_search",
-        "Search indexed chunks with BM25 (Arabic-aware, typo-tolerant, supports \"exact phrases\" and filters). Returns top-K chunks with scores and a 'context' string ready for RAG.",
+        "Search indexed chunks with BM25 (Arabic-aware, typo-tolerant, supports \"exact phrases\" and filters). Returns top-K chunks with scores, a short 'snippet' with the matched words in **bold**, and a 'context' string ready for RAG.",
         {{"type","object"},{"properties", {
             {"query",   {{"type","string"},{"description","Words to search for. Put \"quoted words\" to require an exact phrase."}}},
             {"top_k",   {{"type","integer"},{"default",5}}},
@@ -343,12 +459,13 @@ static json process_mcp_request(const json& req, Bm25Index& index, bool can_writ
                     opts.fuzzy       = args.value("fuzzy", true);
                     opts.collection  = jstr(args, "collection");
                     const auto results = index.search(q, k, opts);
+                    const auto qterms = snippet_query_terms(q);
                     std::string context;
                     json arr = json::array();
                     for (size_t i = 0; i < results.size(); ++i) {
                         const auto& r = results[i];
                         arr.push_back({{"doc_id",r.doc_id},{"chunk_id",r.chunk_id},
-                                       {"score",r.score},{"text",r.text}});
+                                       {"score",r.score},{"snippet",make_snippet(r.text, qterms)},{"text",r.text}});
                         if (!context.empty()) context += "\n\n";
                         context += "[" + std::to_string(i + 1) + "] (" + r.chunk_id + ")\n" + r.text;
                     }

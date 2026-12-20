@@ -41,6 +41,14 @@ static void print_help() {
         "     SWEEKS_PUBLIC_HOST, SWEEKS_NGROK_DOMAIN\n";
 }
 
+// SIGINT/SIGTERM/SIGHUP: fsync the log, then die the normal way. (Starting the
+// public link installs its own handler, which does the same and stops the tunnel.)
+static void on_stop_signal(int sig) {
+    store_fsync_from_signal();
+    std::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
 int main(int argc, char** argv) {
     const char* host_env = std::getenv("SWEEKS_HOST");
     const char* port_env = std::getenv("SWEEKS_PORT");
@@ -236,6 +244,9 @@ int main(int argc, char** argv) {
               << "  The MCP URL (with token) is for the AI client only.\n\n" << std::flush;
 
     started_at = unix_now();
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
+    std::signal(SIGHUP, on_stop_signal);
 
     std::thread server_thread([&svr, host, port]() {
         if (!svr.listen(host.c_str(), port)) {
@@ -332,7 +343,8 @@ int main(int argc, char** argv) {
             std::cout << "  cleared\n";
         }
         else if (cmd == "save") {
-            // Every change is already on disk; "save" now tidies the log.
+            // Every change is already written; "save" forces it to disk and tidies the log.
+            g_store.sync();
             if (g_store.compact()) std::cout << "  log compacted: " << index_path().string()
                                              << " (" << g_store.fileSize() << " bytes)\n";
             else std::cout << "  compact failed\n";

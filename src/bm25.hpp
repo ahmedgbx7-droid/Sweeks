@@ -93,7 +93,10 @@ public:
         std::lock_guard<std::mutex> lock(m_mu);
         auto existing = m_doc_chunks.find(d.id);
         if (existing != m_doc_chunks.end()) {
-            for (size_t idx : existing->second) m_chunks[idx].deleted = true;
+            for (size_t idx : existing->second) {
+                m_chunks[idx].deleted = true;
+                m_live_len -= m_chunks[idx].length;
+            }
             m_dead += existing->second.size();
             m_doc_chunks.erase(existing);
         }
@@ -103,6 +106,7 @@ public:
         auto& doc_chunks = m_doc_chunks[d.id];
         for (auto& c : d.chunks) {
             const size_t idx = m_chunks.size();
+            m_live_len += c.length;
             m_chunks.push_back(std::move(c));
             doc_chunks.push_back(idx);
             for (const auto& kv : m_chunks[idx].term_freq)
@@ -119,7 +123,10 @@ public:
         std::lock_guard<std::mutex> lock(m_mu);
         auto it = m_doc_chunks.find(doc_id);
         if (it == m_doc_chunks.end()) return false;
-        for (size_t idx : it->second) m_chunks[idx].deleted = true;
+        for (size_t idx : it->second) {
+            m_chunks[idx].deleted = true;
+            m_live_len -= m_chunks[idx].length;
+        }
         m_dead += it->second.size();
         m_doc_chunks.erase(it);
         compactIfNeeded();
@@ -132,6 +139,7 @@ public:
         m_postings.clear();
         m_doc_chunks.clear();
         m_dead = 0;
+        m_live_len = 0;
     }
 
     // Searches the index. Quoted parts of the query ("like this") are phrases:
@@ -158,10 +166,9 @@ public:
         std::unordered_map<std::string, int> q_tf;
         for (auto& t : q_tokens) q_tf[t]++;
 
-        int N = 0; double total_len = 0;
-        for (auto& c : m_chunks) if (!c.deleted) { N++; total_len += c.length; }
-        if (N == 0) return results;
-        const double avgdl = total_len / N;
+        const int N = static_cast<int>(m_chunks.size() - m_dead);  // live chunks, kept up to date
+        if (N <= 0) return results;
+        const double avgdl = static_cast<double>(m_live_len) / N;
 
         // Terms to score: (term, weight). Unknown terms are replaced by close spellings.
         std::vector<std::pair<std::string, double>> terms;
@@ -173,6 +180,7 @@ public:
         }
 
         std::unordered_map<size_t, double> scores;
+        std::unordered_map<size_t, int> hits;  // how many of the query terms each chunk contains
         for (const auto& tw : terms) {
             const std::string& t = tw.first;
             auto it = m_postings.find(t);
@@ -191,7 +199,15 @@ public:
                 const double norm = 1.0 - m_b + m_b * c.length / avgdl;
                 const double score = idf * (tf * (m_k1 + 1.0)) / (tf + m_k1 * norm);
                 scores[idx] += score * tw.second;
+                hits[idx]++;
             }
+        }
+
+        // Chunks that contain more of the different query words rank higher.
+        if (terms.size() > 1) {
+            const double denom = static_cast<double>(terms.size() - 1);
+            for (auto& kv : scores)
+                kv.second *= 1.0 + 0.3 * (hits[kv.first] - 1) / denom;
         }
 
         // Phrases are hard requirements; chunks that contain all of them get a bonus.
@@ -208,9 +224,13 @@ public:
         }
 
         std::vector<std::pair<size_t, double>> sorted(scores.begin(), scores.end());
-        std::sort(sorted.begin(), sorted.end(),
-                  [](const auto& a, const auto& b) { return a.second > b.second; });
         const int k = std::min<int>(top_k, static_cast<int>(sorted.size()));
+        if (k <= 0) return results;
+        // Equal scores keep index order, so results are the same on every run.
+        std::partial_sort(sorted.begin(), sorted.begin() + k, sorted.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.second != b.second ? a.second > b.second : a.first < b.first;
+                          });
         for (int i = 0; i < k; ++i) {
             const auto& c = m_chunks[sorted[i].first];
             results.push_back({c.doc_id, c.chunk_id, c.text, sorted[i].second});
@@ -224,8 +244,7 @@ public:
     }
     size_t chunkCount() const {
         std::lock_guard<std::mutex> lock(m_mu);
-        size_t n = 0; for (auto& c : m_chunks) if (!c.deleted) n++;
-        return n;
+        return m_chunks.size() - m_dead;
     }
     size_t vocabSize() const {
         std::lock_guard<std::mutex> lock(m_mu);
@@ -458,7 +477,8 @@ private:
     }
 
     double m_k1, m_b;
-    size_t m_dead = 0;
+    size_t m_dead = 0;           // deleted chunks still in m_chunks
+    long long m_live_len = 0;    // sum of length over live chunks (for avgdl)
     mutable std::mutex m_mu;
     std::vector<Chunk> m_chunks;
     std::unordered_map<std::string, std::vector<size_t>> m_postings;

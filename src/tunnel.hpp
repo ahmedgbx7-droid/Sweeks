@@ -38,6 +38,7 @@ static void stop_tunnel() {
 }
 
 static void on_signal(int) {
+    store_fsync_from_signal();  // get the last changes onto disk before leaving
     tunnel_stopping = true;
     const pid_t pid = tunnel_pid.load();
     if (pid > 0) { kill(-pid, SIGTERM); kill(pid, SIGTERM); }

@@ -8,9 +8,29 @@ are kept.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-20
+
 ### Added
+- `sweeks_search` results have a `snippet` field: a short excerpt around the
+  match with the matched words in **bold** (works for Arabic too). `text` and
+  `context` are unchanged.
 - `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md` and
   GitHub issue / pull request templates.
+
+### Changed
+- Ranking: chunks that contain more of the different query words rank higher,
+  and equal scores are ordered the same way on every run. Top-K selection no
+  longer sorts every match.
+- Faster start-up: when the index is loaded, documents are chunked and
+  tokenized in parallel (at most 4 threads) and added in file order. About 44%
+  faster on a phone with 3000 documents (6.9 s to 3.85 s); the result is the
+  same index as before.
+- Search no longer loops over every chunk: the counters it needs are cached in
+  the index.
+- Writes are still logged at once, but `fsync` is batched (about one second
+  after the last change) and also runs on exit, on SIGINT / SIGTERM / SIGHUP
+  and on `save`. Fewer disk stalls on slow storage; a killed process loses
+  nothing that was acknowledged.
 
 ## [0.6.0] - 2026-12-19
 

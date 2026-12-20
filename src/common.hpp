@@ -20,8 +20,10 @@
 #include <csignal>
 #include <ctime>
 #include <chrono>
+#include <exception>
 #include <mutex>
 #include <thread>
+#include <condition_variable>
 #include <atomic>
 #include <random>
 #include <iomanip>
@@ -40,7 +42,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* SWEEKS_VERSION = "0.6.0";
+static constexpr const char* SWEEKS_VERSION = "0.7.0";
 static constexpr size_t      CHUNK_SIZE     = 800;   // bytes
 static constexpr size_t      CHUNK_OVERLAP  = 100;   // bytes
 static constexpr size_t      MAX_FILE_READ  = 10 * 1024 * 1024; // 10 MB
